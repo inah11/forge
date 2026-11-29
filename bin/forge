@@ -12,7 +12,7 @@
   forge ticket <key>              fetch the ticket via the tracker CLI (gh / twg) -> tickets/<key>.md
   forge refine COS-1              refiner checks the ticket is ready; writes plans/COS-1/refine.{json,md}
   forge refine show COS-1         print questions and verdict
-  forge refine post COS-1         post the open questions to Jira as one comment (asks first)
+  forge refine post COS-1         post the open questions as one comment, then walk proposed ticket edits (each asks first)
   forge refine accept COS-1       mark READY (required before planning unless --force)
   forge plan COS-1 [--repo NAME]  planner (strong model) -> plans/COS-1/plan.{json,md}  [nothing runs yet]; repo from the ticket's `repo:` line or --repo
   forge plan show COS-1           print the plan
@@ -34,7 +34,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import json, os, random, re, shlex, shutil, subprocess, sys, time, urllib.request
+import difflib, json, os, random, re, shlex, shutil, subprocess, sys, time, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -116,14 +116,14 @@ def all_tasks():
 
 TRACKER_PRESETS = {
     "jira":   {"view": "twg view {key}", "comment": "twg comment {key} {text}", "transition": "twg transition {key} {state}",
-               "create": "", "states": {"in_progress": "In Progress", "in_review": "In Review"},
+               "create": "", "edit": "", "states": {"in_progress": "In Progress", "in_review": "In Review"},
                "key_pattern": r"[A-Z][A-Z0-9]{1,9}-\d+", "commit_prefix": "{key}", "branch_key": "{key}"},
     "github": {"view": "gh issue view {key} --comments", "comment": "gh issue comment {key} --body {text}",
                "transition": "gh issue edit {key} --add-label {state}",
-               "create": "gh issue create --title {title} --body {text} --label forge",
+               "create": "gh issue create --title {title} --body {text} --label forge", "edit": "gh issue edit {key} --{field} {text}",
                "states": {"in_progress": "in progress", "in_review": "in review"},
                "repo": "", "key_pattern": r"\d{1,6}", "commit_prefix": "#{key}", "branch_key": "{key}"},
-    "none":   {"view": "", "comment": "", "transition": "", "create": "", "states": {}, "key_pattern": r"[A-Za-z][\w-]{0,40}", "commit_prefix": "{key}", "branch_key": "{key}"},
+    "none":   {"view": "", "comment": "", "transition": "", "create": "", "edit": "", "states": {}, "key_pattern": r"[A-Za-z][\w-]{0,40}", "commit_prefix": "{key}", "branch_key": "{key}"},
 }
 def tracker(c):
     t = dict(TRACKER_PRESETS.get((c.get("tracker") or {}).get("kind", "none"), TRACKER_PRESETS["none"]))
@@ -465,6 +465,9 @@ def render_refine_md(key, r):
     L = [f"# {key} — refinement", "", f"verdict: {r['verdict']}   accepted: {r.get('_accepted', False)}", "", r.get("summary", ""), ""]
     if r.get("questions"):
         L += ["## Questions"] + [f"{q['n']}. [{q['to']}] {q['question']}  — _{q.get('why','')}_" for q in r["questions"]] + [""]
+    if r.get("proposed_edits"):
+        L += ["## Proposed ticket edits (forge refine post applies each only after you press y)"]
+        L += [f"{e.get('n')}. {e.get('what')}{' (applied ' + e['_applied'] + ')' if e.get('_applied') else ''}: {e.get('why', '')}" for e in r["proposed_edits"]] + [""]
     if r.get("unresolved_references"): L += ["## References that do not resolve"] + [f"- {x}" for x in r["unresolved_references"]] + [""]
     if r.get("suggested_split"): L += ["## Suggested split"] + [f"- {x}" for x in r["suggested_split"]] + [""]
     return "\n".join(L)
@@ -476,6 +479,57 @@ def load_refine(c, key):
 def save_refine(c, key, r):
     d = plans_dir(c) / key; d.mkdir(exist_ok=True)
     (d / "refine.json").write_text(json.dumps(r, indent=2)); (d / "refine.md").write_text(render_refine_md(key, r))
+
+def tracker_read(c):
+    """The one tracker command the refiner may run, as (allow-rule prefix, form to show it, full-match regex for the guard), or None.
+    Built from the view template with a valid key; GitHub also accepts it without --comments (non-TTY gh prints the body only then) and with -R <tracker repo>."""
+    t = tracker(c); tpl = t.get("view", "")
+    if "{key}" not in tpl: return None
+    before, after = tpl.split("{key}", 1)
+    key = "(?:" + t["key_pattern"] + ")"
+    if t.get("kind") == "github":
+        repo = f" -R {t['repo']}" if t.get("repo") else ""
+        pat = re.escape(before) + key + (f"(?:{re.escape(after)})?" if after else "") + (f"(?:{re.escape(repo)})?" if repo else "")
+        return before.strip(), f"{before}<key>{after}{repo}", pat
+    return before.strip(), f"{before}<key>{after}", re.escape(before) + key + re.escape(after)
+
+EDIT_FIELDS = {"title": "title", "description": "body"}
+HIDDEN_CHARS = re.compile("[­᠎​-‏‪-‮⁠-⁤⁦-⁩﻿]")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+
+def reveal(text):
+    """What a rendered view hides, made visible: zero-width and bidi characters as <U+XXXX>, HTML comments marked."""
+    text = HIDDEN_CHARS.sub(lambda m: f"<U+{ord(m.group()):04X}>", text)
+    return HTML_COMMENT.sub(lambda m: f"[HTML COMMENT: {m.group()[4:-3].strip()}]", text)
+
+def strip_hidden(text): return HTML_COMMENT.sub("", HIDDEN_CHARS.sub("", text))
+
+def ticket_field(c, key, what):
+    """Current title or description, for the diff. GitHub only; other trackers show the proposed text alone."""
+    t = tracker(c)
+    if t.get("kind") != "github" or not t.get("repo"): return ""
+    r = sh(gh_prefix(c) + f"gh issue view {shlex.quote(key)} --json title,body -R {shlex.quote(t['repo'])}", check=False)
+    try: return json.loads(r.stdout).get(EDIT_FIELDS[what]) or ""
+    except Exception: return ""
+
+def post_edits(c, key, r):
+    """The refiner's proposed ticket edits, one at a time: diff against the current text with hidden content visible, applied only on y."""
+    edits = [e for e in r.get("proposed_edits", []) if e.get("what") in EDIT_FIELDS and not e.get("_applied")]
+    if not edits: return
+    for e in edits:
+        new = e.get("new_text", "")
+        print(f"\nproposed edit {e.get('n')} to the {e['what']}: {e.get('why', '')}")
+        diff = list(difflib.unified_diff(ticket_field(c, key, e["what"]).splitlines(), new.splitlines(), "now", "proposed", lineterm=""))
+        print("\n".join(reveal(l) for l in diff) if diff else reveal(new))
+        clean = strip_hidden(new)
+        if clean != new: print("!! the proposed text holds hidden content (shown above); it is removed before applying")
+        cmd = jira_cmd(c, "edit", key=key, field=EDIT_FIELDS[e["what"]], text=clean)
+        if not cmd: print("this tracker has no edit command; paste the change yourself:\n" + clean); continue
+        if input(f"apply edit {e.get('n')}? [y/N] ").strip().lower() != "y": print("not applied"); continue
+        res = sh(cmd, check=False)
+        if res.returncode == 0: e["_applied"] = now(); print(f"applied edit {e.get('n')}")
+        else: print(f"edit {e.get('n')} FAILED: {res.stderr.strip()[:200]}")
+    save_refine(c, key, r)
 
 def cmd_refine(args):
     if not args: die("usage: forge refine COS-123 | show KEY | post KEY | accept KEY | answer KEY [--auto]")
@@ -490,26 +544,31 @@ def cmd_refine(args):
             r["_accepted"] = True; r["_accepted_at"] = now(); save_refine(c, key, r); print(f"{key} accepted as READY"); return
         if sub == "post":
             qs = [q for q in r.get("questions", []) if q["to"] != "tech-lead" and not q.get("_posted")]
-            if not qs: print("no reporter/platform questions left to post"); return
-            body = "Refinement questions before this is picked up:\n" + "\n".join(f"{q['n']}. ({q['to']}) {q['question']}" for q in qs)
-            print(body); 
-            if input("\nPost this comment to Jira? [y/N] ").strip().lower() != "y": print("not posted"); return
-            jira_comment(c, key, body)
-            for q in qs: q["_posted"] = now()
-            save_refine(c, key, r); return
+            if not qs: print("no reporter/platform questions left to post")
+            else:
+                body = "Refinement questions before this is picked up:\n" + "\n".join(f"{q['n']}. ({q['to']}) {q['question']}" for q in qs)
+                print(body)
+                if input("\nPost this comment to the tracker? [y/N] ").strip().lower() != "y": print("not posted")
+                else:
+                    jira_comment(c, key, body)
+                    for q in qs: q["_posted"] = now()
+                    save_refine(c, key, r)
+            post_edits(c, key, r); return
     key = sub
     tp = ticket_path(key)
     ticket = tp.read_text() if tp.exists() else cmd_ticket([key])
-    read_cmd = tracker(c).get("view", "")
-    allowed = ["Read", "Glob", "Grep", "LS"] + ([f"Bash({read_cmd.split()[0]}:*)"] if read_cmd else [])
+    read = tracker_read(c)
+    allowed = ["Read", "Glob", "Grep", "LS"] + ([f"Bash({read[0]}:*)"] if read else [])
     model = (c.get("models") or {}).get("refiner", "sonnet")
     xflags, xnote = cross_repo(c)
     cmd = claude_cmd(c, PROMPTS / "refiner.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags)
-    body = f"TICKET {key}:\n\n{ticket}\n\n{xnote}\n\nTracker read command for linked issues: {read_cmd or '(none)'}"
+    body = (f"TICKET {key}:\n\n{ticket}\n\n{xnote}\n\n" +
+            (f"Tracker read command for linked issues (the only command you may run; anything else is refused): {read[1]}" if read else "Tracker read command: (none; you may not run commands)"))
     m = re.search(r"^repo:\s*([\w-]+)", ticket, re.M)
     _, rpath, _, _ = repo_for(c, m.group(1) if m else None)
+    env = agent_env(c); env["FORGE_BASH_ONLY"] = read[2] if read else ""   # the guard refuses every other Bash command
     print(f"refining with {model} in {rpath}…", flush=True)
-    res = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=agent_env(c))
+    res = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=env)
     (LOGS / f"refine-{key}.log").write_text(res.stdout + "\n--- stderr ---\n" + res.stderr)
     if res.returncode != 0: die(f"refiner failed, see logs/refine-{key}.log")
     ledger_record("refiner", model, key, res.stdout)
@@ -2463,8 +2522,10 @@ Nothing runs until approve.""",
 refine KEY     refiner re-reads the ticket and says READY or NOT_READY with questions (reporter = you; tech-lead = sourced by the tech lead)
 answer KEY     tech lead drafts answers; you confirm (Enter accept, type your own, h keep for later, q stop); posted on the issue
 answer KEY N "text"   answer question N yourself; posted and marked, no agents run. Use it for the ones you kept with h.
+post KEY       posts the reporter/platform questions as one comment (asks first), then walks the refiner's proposed ticket edits: a diff against the current title or description, hidden characters and HTML comments shown, applied only on y
 accept KEY     mark READY so plan can run (forge next does this itself)
-Comments headed "Answers to refinement questions" count as part of the description on the next run.""",
+Comments headed "Answers to refinement questions" count as part of the description on the next run.
+The refiner may run only the tracker read command (gh issue view <key> [--comments] -R <repo>, or the twg view equivalent); the guard refuses anything else, so it can never write to the tracker itself.""",
   "loop": """forge loop [--every 120]
 The loop loads forge's code once, at start: after installing a new forge, Ctrl-C it and start it again (forge version and forge status say when the running loop is older than the installed one).
 Runs ticks forever in the foreground (Ctrl-C stops). Each tick: reap finished workers (test gate -> tech-lead review -> needs_human, or rework), then start queued tasks whose dependencies are approved, up to max_workers.
