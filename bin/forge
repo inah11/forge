@@ -1651,14 +1651,27 @@ def looks_random(s):
     kinds = ["a" if ch.islower() else "A" if ch.isupper() else "0" if ch.isdigit() else "+" for ch in s]
     return sum(a != b for a, b in zip(kinds, kinds[1:])) / (len(s) - 1) >= 0.45
 
+# "scheme://user:rest@": rest runs to the last "@", since a password may hold "@" or "/"
+URL_CREDENTIAL = re.compile(r"""([A-Za-z0-9+.-]*)://([^/\s:"'\[]*):([^\s"'<>`)]*)@""")
+
+def _mask_url_password(m):
+    """Mask the password, unless what looks like one is certainly a port: digits then "/", "?" or "#" on a web URL whose first
+    part is a host name (dotted, or localhost), or where every later "@" opens a path segment (".../@scope"). Elsewhere, such as
+    a database URL or "user:12/34@host", it is a password."""
+    scheme, host, rest = m.group(1).lower(), m.group(2), m.group(3) + "@"
+    port = re.match(r"[0-9]{1,5}(?=[/?#])", rest)
+    if port and scheme in ("http", "https", "ws", "wss"):
+        scoped = all(rest[i - 1] == "/" for i, ch in enumerate(rest) if ch == "@")
+        if "." in host or host.lower() == "localhost" or scoped: return m.group()
+    return f"{m.group(1)}://{m.group(2)}:***@"
+
 def mask_secrets(text):
     """Anything that looks like a credential, replaced."""
     for k, v in os.environ.items():
         if SECRET_ENV.search(k) and v and len(v) >= 8: text = text.replace(v, "***")
     text = PRIVATE_KEY.sub("***private key removed***", text)
     text = TOKEN_FORMATS.sub("***", text)
-    # a password in a URL, up to the last "@" (it may hold "@" or "/"); a port number is not one
-    text = re.sub(r"""(://[^/\s:"']*:)(?![0-9]{1,5}(?:[/?#\s"']|$))[^\s"'<>`)]*@""", r"\1***@", text)
+    text = URL_CREDENTIAL.sub(_mask_url_password, text)
     text = re.sub(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}", r"\1 ***", text)
     text = re.sub(r"(?i)\b([a-z0-9_]*(?:api[_-]?key|token|secret|password)[a-z0-9_]*)\s*[=:]\s*\S+", r"\1=***", text)
     return re.sub(r"[A-Za-z0-9+/=_-]{32,}", lambda m: "***" if looks_random(m.group()) else m.group(), text)

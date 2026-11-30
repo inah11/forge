@@ -369,5 +369,24 @@ class ScrubTest(unittest.TestCase):
         for plain in ("https://h.test:8080/a@b", "https://h.test/users/a@b.test", PR):
             self.assertEqual(self.scrub(plain), plain)
 
+    def test_url_password_that_looks_like_a_port_is_masked(self):
+        """Digits then "/", "?" or "#" read like a port; on a database URL, or after a name that is not a host, it is a password."""
+        for url, secret in (("postgres://admin:" + "1234/abc" + "@db.test/app", "1234/abc"),
+                            ("mysql://db.user:" + "99/pw77" + "@db.test", "99/pw77"),
+                            ("redis://:" + "12345?zz9" + "@cache.test", "12345?zz9"),
+                            ("amqp://localhost:" + "55#qq1" + "@mq.test", "55#qq1"),
+                            ("https://admin:" + "9876/zz4" + "@api.test/v1", "9876/zz4")):
+            with self.subTest(url):
+                out = self.scrub(url)
+                self.assertNotIn(secret, out)
+                self.assertIn(url.rsplit("@", 1)[1], out)
+
+    def test_a_port_with_an_at_sign_later_in_the_url_is_kept(self):
+        for url in ("https://h.test:8080/a@b", "http://localhost:3000/users/a@b.test", "http://localhost:5173/@vite/client",
+                    "https://registry:5000/pkg/@scope/x", "http://[::1]:3000/@fs/x", "http://[::1]:3000/u/a@b.test",
+                    "wss://h.test:443/ws?u=a@b.test"):
+            with self.subTest(url):
+                self.assertEqual(self.scrub(url), url)
+
     def test_text_after_a_key_is_kept(self):
         self.assertIn("then the next line", self.scrub(PLANTED_KEY + "\nthen the next line"))
