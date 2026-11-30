@@ -452,13 +452,21 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
             why = reason or logged.get("reason", "")   # recorded by an earlier close that was approved but did not merge
             body += f"\n\nWithdrawn, superseded by #{superseded_by or (load(wd[0], 'state.json') or {}).get('superseded_by')}: " + ", ".join(wd) + (f"\nReason: {why}" if why else "")
         return mask_secrets(body)
+    reviewed = []
+    def approve(): reviewed.append(True); on_yes()
     if c.get("audit", True):
         print("writing the audit log into the repo…", flush=True)
-        apr = write_audit(c, key, rpath, retry=retry, on_yes=on_yes,
+        apr = write_audit(c, key, rpath, retry=retry, on_yes=approve,
                           show=(f"closing comment for {key} (the audit PR link is added)", redact(c, closing(prs))))
         if apr: prs.append(apr)
     body = closing(prs)
     print(f"\nclosing comment:\n{reveal(redact(c, body))}")
+    if not reviewed:   # no files were shown (audit off, already committed, or unchanged): the comment still needs a yes
+        if hidden_parts(redact(c, body)): print("!! the comment holds hidden content, marked above")
+        try: ok = input(f"\npost this comment and close {key}? [y/N] ").strip().lower() in ("y", "yes")
+        except EOFError: ok = False
+        if not ok: die(f"not closed: nothing was posted or withdrawn. The issue is still open: {retry}")
+        on_yes()
     if tracker(c).get("kind") == "github":
         r = sh(gh_prefix(c) + f"gh issue close {shlex.quote(key)} -R {shlex.quote(tracker(c)['repo'])} --comment {shlex.quote(redact(c, body))}", check=False)
         print((r.stdout or r.stderr).strip())
@@ -1625,19 +1633,19 @@ import glob as _glob
 import xml.etree.ElementTree as _ET
 
 # A private key block (PEM, OpenSSH, PGP) to its END line. With no END (cut off), its header and what follows that is key
-# material: on later lines, base64 (a run of 16+, or any length filling the line), "Proc-Type: ..." style headers and blank
+# material: on later lines, base64 (a run of 16+, or any length filling the line), PEM headers (Proc-Type, DEK-Info, ...) and blank
 # lines; or long base64 runs on the same line. A line ends in a newline, "\n" inside JSON, or <br>.
 _WS = r'(?:[ \t]|\\t)'
 _BREAK = r'(?:(?:\\r|\r)?(?:\\n|\n)|<br\s*/?>)'
 _END_OF_LINE = r'(?=' + _WS + r'*(?:\\[rn]|[\r\n]|<br|"|$))'
 _B64_RUN = r'[A-Za-z0-9+/=]{16,}[,;.`\']*'
 _KEY_PART = (r'(?:' + _WS + r'*' + _BREAK + r'[ \t>|]*(?:' + _B64_RUN + r'|[A-Za-z0-9+/=]+' + _END_OF_LINE +
-             r'|[A-Za-z][A-Za-z-]*:[^\n\\"<]*|' + _END_OF_LINE + r')|' + _WS + r'+' + _B64_RUN + r')')
+             r'|(?:Proc-Type|DEK-Info|Comment|Version|Charset|MessageID|Hash):[^\n\\"<]*|' + _END_OF_LINE + r')|' + _WS + r'+' + _B64_RUN + r')')
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
                          r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|" + _KEY_PART + r"*)", re.S)
 TOKEN_FORMATS = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{30,}"   # GitHub, GitLab, npm
-    r"|sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}"                                      # Anthropic, OpenAI, Stripe
+    r"|sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}"                                      # Anthropic, OpenAI, Stripe
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|xox[abeoprs]-[A-Za-z0-9-]{10,}"             # AWS, Google, Slack
     r"|ATATT[A-Za-z0-9_=-]{20,}|sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,}"                      # Atlassian, Supabase
     r"|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{8,})")                            # JWT
@@ -1651,19 +1659,30 @@ def looks_random(s):
     kinds = ["a" if ch.islower() else "A" if ch.isupper() else "0" if ch.isdigit() else "+" for ch in s]
     return sum(a != b for a, b in zip(kinds, kinds[1:])) / (len(s) - 1) >= 0.45
 
-# "scheme://user:rest@": rest runs to the last "@", since a password may hold "@" or "/"
-URL_CREDENTIAL = re.compile(r"""([A-Za-z0-9+.-]*)://([^/\s:"'\[]*):([^\s"'<>`)]*)@""")
+URL_USER = re.compile(r"""(?<![A-Za-z0-9+.-])([A-Za-z0-9+.-]*)://([^/\s:"'\[]{0,256}):""")   # "scheme://user:", before a password or a port
+_HOST = (r"""(?:\[[0-9A-Fa-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9-]*[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*)"""
+         r"""(?::\d{1,5})?(?=$|[/?#\s"'<>)\]`,;]|\.(?:\s|$))""")
+URL_HOST = re.compile(_HOST)
+URL_PASSWORD = re.compile(r"""(?:(?!"\s*[,}\]])\S){0,1024}@""")   # to the last "@" of the word: it may hold "@", "/", quotes, brackets
+URL_PASSWORD_SPACED = re.compile(r"(?!\s)(?:(?!://)[^\r\n]){0,128}?@(?=" + _HOST + ")")
+PORT_LIKE = re.compile(r"[0-9]{1,5}(?![A-Za-z0-9])")
 
-def _mask_url_password(m):
-    """Mask the password, unless what looks like one is certainly a port: digits then "/", "?" or "#" on a web URL whose first
-    part is a host name (dotted, or localhost), or where every later "@" opens a path segment (".../@scope"). Elsewhere, such as
-    a database URL or "user:12/34@host", it is a password."""
-    scheme, host, rest = m.group(1).lower(), m.group(2), m.group(3) + "@"
-    port = re.match(r"[0-9]{1,5}(?=[/?#])", rest)
-    if port and scheme in ("http", "https", "ws", "wss"):
-        scoped = all(rest[i - 1] == "/" for i, ch in enumerate(rest) if ch == "@")
-        if "." in host or host.lower() == "localhost" or scoped: return m.group()
-    return f"{m.group(1)}://{m.group(2)}:***@"
+def _is_port(scheme, rest, after):
+    """rest ("...@") starts like "host:port" on a web URL and cannot hold a password: every "@" opens a path segment
+    (".../@scope"), or sits in a "?name=value" query, or what follows the last one is no host name ("pkg@1.2.3")."""
+    if scheme.lower() not in ("http", "https", "ws", "wss") or not re.match(r"[0-9]{1,5}(?=[/?#])", rest): return False
+    scoped = all(rest[i - 1] == "/" for i, ch in enumerate(rest) if ch == "@")
+    return scoped or bool(re.search(r"[?#].*=", rest.split("@")[0])) or not URL_HOST.match(after)
+
+def mask_url_passwords(text):
+    """The password in "scheme://user:password@host". When it cannot be told from a port and a path, it is masked."""
+    out, done = [], 0
+    for m in URL_USER.finditer(text):
+        if m.start() < done: continue
+        pw = URL_PASSWORD.match(text, m.end()) or (None if PORT_LIKE.match(text, m.end()) else URL_PASSWORD_SPACED.match(text, m.end()))
+        if not pw or _is_port(m.group(1), pw.group(), text[pw.end():]): continue
+        out.append(text[done:m.end()] + "***@"); done = pw.end()
+    return "".join(out) + text[done:]
 
 def mask_secrets(text):
     """Anything that looks like a credential, replaced."""
@@ -1671,7 +1690,7 @@ def mask_secrets(text):
         if SECRET_ENV.search(k) and v and len(v) >= 8: text = text.replace(v, "***")
     text = PRIVATE_KEY.sub("***private key removed***", text)
     text = TOKEN_FORMATS.sub("***", text)
-    text = URL_CREDENTIAL.sub(_mask_url_password, text)
+    text = mask_url_passwords(text)
     text = re.sub(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}", r"\1 ***", text)
     text = re.sub(r"(?i)\b([a-z0-9_]*(?:api[_-]?key|token|secret|password)[a-z0-9_]*)\s*[=:]\s*\S+", r"\1=***", text)
     return re.sub(r"[A-Za-z0-9+/=_-]{32,}", lambda m: "***" if looks_random(m.group()) else m.group(), text)
@@ -2339,6 +2358,12 @@ def render_audit(c, key):
     L += ["## totals", f"- subtasks {len(rows)}; notional agent spend ${total_cost:.2f} (API-equivalent; the owner ran on a subscription)", f"- false accepts: {sum(1 for _, _, st in rows if any(x.get('false_accept') for x in st.get('round_log', [])))}", f"- owner rejects: {sum(1 for _, _, st in rows for x in st.get('round_log', []) if x.get('outcome') == 'human_rejected')}"]
     return scrub(c, "\n".join(L))
 
+def restore_files(rp, rel_files):
+    """Put the files back as committed; remove those that were never committed."""
+    for f in rel_files:
+        sh(["git", "reset", "-q", "HEAD", "--", f], cwd=rp, check=False)
+        if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: (rp / f).unlink(missing_ok=True)
+
 def review_files(c, rp, rel_files, again, show=None):
     """Show the changed files as they will be published (hidden content made visible), and show=(title, text) beside them, and
     ask. Anything but yes, Ctrl-C included, puts the repo back as it was and stops: nothing is committed or pushed."""
@@ -2350,21 +2375,19 @@ def review_files(c, rp, rel_files, again, show=None):
         yes = input(f"\nmerge these {len(rel_files)} file(s) into {c['base_branch']}? [y/N] ").strip().lower() in ("y", "yes")
     except EOFError: pass
     finally:
-        if not yes:
-            for f in rel_files:
-                if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: (rp / f).unlink(missing_ok=True)
+        if not yes: restore_files(rp, rel_files)
     if not yes: die(f"not merged: nothing was committed or pushed. {again}")
 
 def publish_files(c, rpath, key, branch, rel_files, subject, body, retry=None, show=None, on_yes=None):
     """After the owner's yes, commit the given files in the repo as the owner on a fresh branch from base, push, PR, squash-merge,
-    pull base. Returns PR url, or None when the files are unchanged or the commit failed."""
+    pull base. Returns PR url, or None when there is nothing to commit. Stops if the commit fails."""
     rp = Path(rpath)
     if not sh(["git", "status", "--porcelain", "--"] + rel_files, cwd=rp, check=False).stdout.strip(): return None
     retry = retry or f"forge ticket close {key}"
     if branch.endswith("-tutorial"): again = f"forge tutorial {key} writes a new one."
     elif sh(["git", "cat-file", "-e", f"HEAD:docs/forge/{key}/audit.md"], cwd=rp, check=False).returncode == 0:
-        again = (f"The issue is still open. An audit is already committed on {c['base_branch']}, so {retry} closes the issue "
-                 f"with that one and does not ask about files.")
+        again = (f"The issue is still open. An audit is already committed on {c['base_branch']}, so {retry} uses that one, "
+                 f"shows no files, and asks only before posting the closing comment.")
     else: again = f"The issue is still open: {retry} renders the files again and asks again."
     review_files(c, rp, rel_files, again, show)
     if on_yes: on_yes()
@@ -2372,9 +2395,14 @@ def publish_files(c, rpath, key, branch, rel_files, subject, body, retry=None, s
     sh(["git", "checkout", "-q", "-B", branch, f"origin/{c['base_branch']}"], cwd=rp)
     sh(["git", "add", "--"] + rel_files, cwd=rp)
     commit = ["git"] + git_id_flags(c) + ["commit", "-q", "-m", subject, "-m", body] + shlex.split(c.get("signoff_commit_flags", ""))
-    r = sh(commit, cwd=rp, check=False)
-    if r.returncode != 0:
-        sh(["git", "checkout", "-q", c["base_branch"]], cwd=rp, check=False); return None
+    unchanged = sh(["git", "diff", "--cached", "--quiet"], cwd=rp, check=False).returncode == 0
+    r = None if unchanged else sh(commit, cwd=rp, check=False)
+    if unchanged or r.returncode != 0:
+        restore_files(rp, rel_files)
+        sh(["git", "checkout", "-q", c["base_branch"]], cwd=rp, check=False)
+        sh(["git", "branch", "-q", "-D", branch], cwd=rp, check=False)
+        if unchanged: return None
+        die(f"the commit failed, so nothing was published: {(r.stderr or r.stdout).strip()[-300:]}\nFix it, then {retry}.")
     push = sh(["git", "push", "-u", "origin", branch], cwd=rp, check=False, env=git_env(c))
     if push.returncode != 0: die(f"push of {branch} failed: {push.stderr.strip()[-300:]}")
     pr = sh(["gh", "pr", "create", "--title", subject, "--body", body, "--head", branch, "--base", c["base_branch"]], cwd=rp, check=False)
@@ -2399,8 +2427,21 @@ def plan_for_repo(c, key):
     """plan.json as it lands in the repo: without the copied ticket text, scrubbed."""
     return scrub(c, json.dumps({k: v for k, v in read_plan(c, key).items() if not k.startswith("_ticket")}, indent=2))
 
-def write_audit(c, key, rpath, **review):
-    """docs/forge/<key>/ in the code repo: audit.md, plan.json, evidence summaries, tutorial.md. Idempotent: skipped if already on base."""
+def write_audit(c, key, rpath, on_yes=None, **review):
+    """docs/forge/<key>/ in the code repo: audit.md, plan.json, evidence summaries, tutorial.md. Idempotent: skipped if already on base.
+    Anything that stops it before the owner's yes (Ctrl-C during the tutorial, say) leaves the repo as it was."""
+    out = Path(rpath) / "docs" / "forge" / str(key); approved = []
+    def yes():
+        approved.append(True)
+        if on_yes: on_yes()
+    try: return _write_audit(c, key, rpath, on_yes=yes, **review)
+    except BaseException:
+        if not approved:
+            names = ["audit.md", "plan.json", "tutorial.md"] + [p.name for p in out.glob("owner-run-*.md")]
+            restore_files(Path(rpath), [str((out / n).relative_to(rpath)) for n in names])
+        raise
+
+def _write_audit(c, key, rpath, **review):
     rel_dir = Path("docs") / "forge" / str(key); out = Path(rpath) / rel_dir
     if (out / "audit.md").exists() and not sh(["git", "status", "--porcelain", str(rel_dir)], cwd=rpath, check=False).stdout.strip():
         print(f"audit already committed at {rel_dir}"); return None
@@ -2872,7 +2913,7 @@ Before running anything it checks the script against the repo: every test class 
 --from N resumes at step N keeping the evidence of earlier steps, so a failed device leg is rerun without the unit suite. --base-url overrides the server address (default http://127.0.0.1:8080 over adb reverse). --dry-run prints the commands without running.""",
   "doctor": """forge doctor [check ...] [--base-url URL]
 Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
-  "audit": "At forge ticket close, forge renders docs/forge/<key>/audit.md (refinement, plan, every subtask's models, rounds, verdicts, rejects, false accepts, PRs, owner runs, notional cost), plan.json, owner-run summaries and tutorial.md (the ticket in plain words; see forge help tutorial) into the code repo, shows each file and the closing comment and asks merge? [y/N]; only on y it commits them as you on forge/<key>-audit, opens the PR, squash-merges it and lists it in the closing comment (otherwise nothing is published and the issue stays open). Secrets are masked and links and images become plain text. Set \"audit\": false in forge.json to turn it off; that also skips the tutorial.",
+  "audit": "At forge ticket close, forge renders docs/forge/<key>/audit.md (refinement, plan, every subtask's models, rounds, verdicts, rejects, false accepts, PRs, owner runs, notional cost), plan.json, owner-run summaries and tutorial.md (the ticket in plain words; see forge help tutorial) into the code repo, shows each file and the closing comment and asks merge? [y/N]; only on y it commits them as you on forge/<key>-audit, opens the PR, squash-merges it and lists it in the closing comment (otherwise nothing is published and the issue stays open). With no files to show it still asks before posting the closing comment. Secrets are masked and links and images become plain text. Set \"audit\": false in forge.json to turn it off; that also skips the tutorial.",
   "tutorial": """forge tutorial <key>
 Regenerates docs/forge/<key>/tutorial.md, shows it, asks merge? [y/N], and on y publishes it as you on forge/<key>-tutorial (PR, squash-merge), for tickets closed before tutorials existed or a tutorial you want redone. The repo must be on the base branch.
 The tutorial explains the ticket so a 5-year-old could follow it: the problem, what changed, how the design fits together, how the tests prove it, then a short "For grown-ups" list of the real files and ideas. One model call (forge.json models.tutorial, default sonnet, on forge's own login) reads the audit, plan.json and each merged PR's diff; prompts/tutorial.md is the prompt.

@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -178,7 +179,7 @@ class ReviewGateTest(PublishCase):
         self.assertEqual(self.device_state()["state"], "withdrawn")
         self.git("fetch", "-q"); self.git("merge", "-q", "--ff-only", "origin/forge/7-audit"); self.git("push", "-q")   # merged on GitHub
         self.merge_fails = False
-        out, stopped = self.close()
+        out, stopped = self.close("y")
         self.assertFalse(stopped, out)
         self.assertIn("product changed", self.closing_comments()[0])
 
@@ -256,6 +257,61 @@ class ReviewGateTest(PublishCase):
         out, stopped = self.run_forge(lambda: self.forge.cmd_tutorial(["7"]), [])
         self.assertFalse(stopped, out)
         self.assertIn("unchanged", out)
+        self.assert_nothing_left_the_machine()
+
+
+class CloseAlwaysAsksTest(ReviewGateTest.__base__):
+    """Every close that posts a comment asks first, also when there are no files to review."""
+
+    with_open_owner_step = ReviewGateTest.with_open_owner_step
+    device_state = ReviewGateTest.device_state
+    supersede = ReviewGateTest.supersede
+    closing_comments = ReviewGateTest.closing_comments
+
+    def commit_audit(self):
+        d = self.repo / "docs/forge/7"; d.mkdir(parents=True)
+        (d / "audit.md").write_text("AUDIT\n")
+        self.git("add", "docs"); self.git("commit", "-q", "-m", "docs"); self.git("push", "-q")
+
+    def assert_asks_before_closing(self):
+        self.with_open_owner_step()
+        before = self.device_state()
+        out, stopped = self.supersede("12", "product changed", "n")
+        self.assertTrue(stopped, out)
+        self.assertIn("product changed", out)   # the comment is shown before the question
+        self.assertEqual(self.closing_comments(), [])
+        self.assertEqual(self.device_state(), before)
+        self.assertFalse((self.tmp / "tickets" / "7.closed").exists())
+        out, stopped = self.supersede("12", "product changed", "y")
+        self.assertFalse(stopped, out)
+        self.assertEqual(len(self.closing_comments()), 1)
+        self.assertTrue((self.tmp / "tickets" / "7.closed").exists())
+
+    def test_asks_when_the_audit_is_off(self):
+        self.c["audit"] = False
+        self.assert_asks_before_closing()
+
+    def test_asks_when_the_audit_is_already_committed(self):
+        self.commit_audit()
+        self.assert_asks_before_closing()
+
+
+class CleanUpTest(PublishCase):
+    def test_ctrl_c_during_the_tutorial_model_leaves_the_repo_clean(self):
+        self.model.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.close()
+        self.assert_nothing_left_the_machine()
+
+    def test_failed_commit_keeps_the_issue_open_and_the_repo_clean(self):
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\necho refused by hook >&2\nexit 1\n"); hook.chmod(0o755)
+        self.git("config", "core.hooksPath", str(hook.parent))
+        out, stopped = self.close("y")
+        self.assertTrue(stopped, out)
+        self.assertIn("refused by hook", out)
+        self.assertEqual([l for l in self.gh if "issue close" in l], [])
+        self.assertFalse((self.tmp / "tickets" / "7.closed").exists())
         self.assert_nothing_left_the_machine()
 
 
@@ -366,7 +422,7 @@ class ScrubTest(unittest.TestCase):
                 for part in ("ss/w0rd", "cr/et9", "2/x@"):
                     self.assertNotIn(part, out)
                 self.assertIn(url.rsplit("@", 1)[1], out)   # the host stays
-        for plain in ("https://h.test:8080/a@b", "https://h.test/users/a@b.test", PR):
+        for plain in ("https://h.test/users/a@b.test", PR):
             self.assertEqual(self.scrub(plain), plain)
 
     def test_url_password_that_looks_like_a_port_is_masked(self):
@@ -382,11 +438,49 @@ class ScrubTest(unittest.TestCase):
                 self.assertIn(url.rsplit("@", 1)[1], out)
 
     def test_a_port_with_an_at_sign_later_in_the_url_is_kept(self):
-        for url in ("https://h.test:8080/a@b", "http://localhost:3000/users/a@b.test", "http://localhost:5173/@vite/client",
-                    "https://registry:5000/pkg/@scope/x", "http://[::1]:3000/@fs/x", "http://[::1]:3000/u/a@b.test",
-                    "wss://h.test:443/ws?u=a@b.test"):
+        for url in ("http://localhost:5173/@vite/client", "https://registry:5000/pkg/@scope/x", "http://[::1]:3000/@fs/x",
+                    "http://[::1]:3000/u/a@b.test", "wss://h.test:443/ws?u=a@b.test", "http://h.test:8080/pkg@1.2.3",
+                    "see http://localhost:80 and mail a@b.test", "db at postgres://db:5432 contact admin@x.test",
+                    "[docs](http://localhost:3000) <a@b.test>", '{"u":"http://localhost:3000","e":"a@b.test"}'):
             with self.subTest(url):
                 self.assertEqual(self.scrub(url), url)
+
+    def test_url_password_with_punctuation_or_spaces_is_masked(self):
+        for ch in (")", "'", '"', "<", ">", "`", " ", " two words "):
+            secret = "pa" + ch + "w0rdzz"
+            with self.subTest(repr(ch)):
+                out = self.scrub("postgres://admin:" + secret + "@db.test/app")
+                self.assertNotIn("w0rdzz", out)
+                self.assertIn("db.test/app", out)
+
+    def test_web_url_that_could_hold_a_password_is_masked(self):
+        """host:port/path@name and user:digits/rest@host look the same; when what follows "@" can be a host, it is masked."""
+        for url, secret in (("https://first.last:" + "8080/secretPw" + "@api.test/v1", "secretPw"),
+                            ("http://localhost:3000/users/a@b.test", "3000/users"), ("https://h.test:8080/a@b", "8080/a")):
+            with self.subTest(url):
+                self.assertNotIn(secret, self.scrub(url))
+
+    def test_ordinary_lines_after_a_cut_off_key_are_kept(self):
+        first = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz"
+        out = self.scrub(f"{BEGIN}\n{first}\n\nNote: this was rotated\nOwner: me")
+        self.assertNotIn(first, out)
+        self.assertIn("Note: this was rotated", out); self.assertIn("Owner: me", out)
+
+    def test_names_that_start_with_sk_are_kept(self):
+        for name in ("sk-learn-compatibility-layer-update", "branch sk-index-rebuild-for-search-v2"):
+            with self.subTest(name):
+                self.assertEqual(self.scrub(name), name)
+        for token in ("sk-" + "a1B2" * 12, "sk-proj-" + "a1B2_c3-" * 5, "sk-ant-" + "api03-" + "ab12" * 12, "sk-svcacct-" + "x9" * 20):
+            with self.subTest(token[:11]):
+                self.assertEqual(self.scrub(token), "***")
+
+    def test_large_awkward_text_is_scrubbed_quickly(self):
+        """scrub also runs on device logs: no input may make it quadratic."""
+        for name, text in {"one long word": "x" * 200000, "long password-less url": "http://u:" + "x" * 200000,
+                           "many url starts in one word": "a://u:" * 33000}.items():
+            with self.subTest(name):
+                start = time.time(); self.scrub(text)
+                self.assertLess(time.time() - start, 5)
 
     def test_text_after_a_key_is_kept(self):
         self.assertIn("then the next line", self.scrub(PLANTED_KEY + "\nthen the next line"))

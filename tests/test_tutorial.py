@@ -154,7 +154,7 @@ class TutorialTest(unittest.TestCase):
     # f
     def test_audit_false_means_no_tutorial_at_ticket_close(self):
         self.c["audit"] = False
-        with mock.patch.object(self.forge, "run_gate", lambda cmd, cwd: ("green", "")):
+        with mock.patch.object(self.forge, "run_gate", lambda cmd, cwd: ("green", "")), mock.patch("builtins.input", return_value="y"):
             self.quiet(self.forge.ticket_close, self.c, "7")
         self.model.assert_not_called()
         self.publish.assert_not_called()
