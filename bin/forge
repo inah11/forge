@@ -497,6 +497,8 @@ def tracker_read(c):
 
 EDIT_FIELDS = {"title": "title", "description": "body"}
 HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)   # an unclosed one too: GitHub hides everything after <!--
+# Markdown GitHub does not render: link reference definitions (e.g. "[//]: # (...)"; not [^1]: footnotes) and links with no text
+HIDDEN_MD = re.compile(r"(?m)^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*\S.*$|(?<!!)\[\]\([^)\n]*\)")
 INVISIBLE = {0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0}   # combining grapheme joiner and letters that render as blank
 
 def hidden_char(ch):
@@ -509,20 +511,28 @@ def hidden_char(ch):
 
 def reveal_chars(text): return "".join(f"<U+{ord(ch):04X}>" if hidden_char(ch) else ch for ch in text)
 
+def reveal_md(text):
+    out, last = [], 0
+    for m in HIDDEN_MD.finditer(text):
+        out += [reveal_chars(text[last:m.start()]), "[HIDDEN MARKDOWN: " + reveal_chars(m.group()) + "]"]; last = m.end()
+    return "".join(out) + reveal_chars(text[last:])
+
 def reveal(text):
     """What a rendered ticket hides, made visible: every hidden character as <U+XXXX>, every HTML comment (closed or not) as
-    [HTML COMMENT: ...] on one line, so a diff line by line still shows it whole."""
+    [HTML COMMENT: ...] on one line, so a diff line by line still shows it whole, and Markdown that does not render as
+    [HIDDEN MARKDOWN: ...]."""
     out, last = [], 0
     for m in HTML_COMMENT.finditer(text):
         inner = m.group()[4:]; inner = inner[:-3] if inner.endswith("-->") else inner
-        out += [reveal_chars(text[last:m.start()]),
+        out += [reveal_md(text[last:m.start()]),
                 "[HTML COMMENT: " + " ⏎ ".join(l.strip() for l in reveal_chars(inner).split("\n") if l.strip()) + "]"]
         last = m.end()
-    return "".join(out) + reveal_chars(text[last:])
+    return "".join(out) + reveal_md(text[last:])
 
 def hidden_parts(text):
-    """The HTML comments and hidden characters in text, counted, to tell what hidden content a proposal adds."""
-    return Counter(HTML_COMMENT.findall(text)) + Counter(ch for ch in HTML_COMMENT.sub("", text) if hidden_char(ch))
+    """The HTML comments, unrendered Markdown and hidden characters in text, counted, to tell what hidden content a proposal adds."""
+    rest = HTML_COMMENT.sub("", text)
+    return Counter(HTML_COMMENT.findall(text)) + Counter(HIDDEN_MD.findall(rest)) + Counter(ch for ch in HIDDEN_MD.sub("", rest) if hidden_char(ch))
 
 def ticket_field(c, key, what):
     """Current title or description as (text, None), or (None, why) when it cannot be read. Called only for GitHub,
@@ -548,7 +558,7 @@ def post_edits(c, key, r):
         n, what, new = reveal(str(e.get("n"))), e["what"], e.get("new_text")
         print(f"\nproposed edit {n} to the {what}: {reveal(str(e.get('why', '')))}")
         if not isinstance(new, str) or not new.strip(): print("  no new text given; skipped"); continue
-        final = redact(c, new.replace("\r\n", "\n"))   # exactly what jira_cmd sends
+        new = new.replace("\r\n", "\n"); final = redact(c, new)   # jira_cmd redacts new once: final is exactly what it sends
         if not tracker(c).get("edit"):
             print("this tracker has no edit command; paste the change yourself:\n" + reveal(final)); e["_shown"] = now(); continue
         current, why = ticket_field(c, key, what)
@@ -559,7 +569,7 @@ def post_edits(c, key, r):
             print("!! the proposed text adds hidden content (marked above as <U+...> or [HTML COMMENT: ...]); not offered. "
                   "If you want the change, make it in the tracker yourself."); continue
         if input(f"apply edit {n}? [y/N] ").strip().lower() != "y": print("not applied"); continue
-        res = sh(jira_cmd(c, "edit", key=key, field=EDIT_FIELDS[what], text=final), check=False)
+        res = sh(jira_cmd(c, "edit", key=key, field=EDIT_FIELDS[what], text=new), check=False)
         if res.returncode == 0: e["_applied"] = now(); print(f"applied edit {n}")
         else: print(f"edit {n} FAILED: {reveal(res.stderr.strip()[:200])}")
     save_refine(c, key, r)
@@ -579,15 +589,18 @@ def cmd_refine(args):
             qs = [q for q in r.get("questions", []) if q["to"] != "tech-lead" and not q.get("_posted")]
             if not qs: print("no reporter/platform questions left to post")
             else:
-                body = redact(c, "Refinement questions before this is picked up:\n" + "\n".join(f"{q['n']}. ({q['to']}) {q['question']}" for q in qs))
-                print(reveal(body))   # exactly what jira_comment posts, hidden content marked
-                if hidden_parts(body): print("!! the questions hold hidden content (marked above as <U+...> or [HTML COMMENT: ...]); not posted. "
-                                             "If you want them on the ticket, post them yourself.")
-                elif input("\nPost this comment to the tracker? [y/N] ").strip().lower() != "y": print("not posted")
-                else:
-                    jira_comment(c, key, body)
-                    for q in qs: q["_posted"] = now()
-                    save_refine(c, key, r)
+                line = lambda q: f"{q['n']}. ({q['to']}) {q['question']}".replace("\r\n", "\n")
+                held = [q for q in qs if hidden_parts(redact(c, line(q)))]
+                for q in held: print(f"!! question {reveal(str(q['n']))} holds hidden content; not posted (post it yourself if you want it):\n{reveal(redact(c, line(q)))}")
+                qs = [q for q in qs if q not in held]
+                body = "Refinement questions before this is picked up:\n" + "\n".join(line(q) for q in qs)
+                if qs:
+                    print(reveal(redact(c, body)))   # jira_comment redacts body once: this is exactly what it posts
+                    if input("\nPost this comment to the tracker? [y/N] ").strip().lower() != "y": print("not posted")
+                    else:
+                        jira_comment(c, key, body)
+                        for q in qs: q["_posted"] = now()
+                        save_refine(c, key, r)
             post_edits(c, key, r); return
     key = sub
     tp = ticket_path(key)
@@ -2557,7 +2570,7 @@ Nothing runs until approve.""",
 refine KEY     refiner re-reads the ticket and says READY or NOT_READY with questions (reporter = you; tech-lead = sourced by the tech lead)
 answer KEY     tech lead drafts answers; you confirm (Enter accept, type your own, h keep for later, q stop); posted on the issue
 answer KEY N "text"   answer question N yourself; posted and marked, no agents run. Use it for the ones you kept with h.
-post KEY       posts the reporter/platform questions as one comment (asks first; not offered if they hold hidden content), then walks the refiner's proposed ticket edits: a diff of exactly what would be written against the current title or description, hidden characters and HTML comments shown; an edit that adds hidden content is never offered; the rest are applied only on y
+post KEY       posts the reporter/platform questions as one comment (asks first; a question with hidden content is held back), then walks the refiner's proposed ticket edits: a diff of exactly what would be written against the current title or description, hidden characters and HTML comments shown; an edit that adds hidden content is never offered; the rest are applied only on y
 accept KEY     mark READY so plan can run (forge next does this itself)
 Comments headed "Answers to refinement questions" count as part of the description on the next run.
 The refiner may run only the tracker read command (gh issue view <key> [--comments] -R <repo>, or the twg view equivalent); the guard refuses anything else, so it can never write to the tracker itself.""",
