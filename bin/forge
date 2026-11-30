@@ -466,6 +466,7 @@ def refine_path(c, key, name): return plans_dir(c) / key / name
 
 def render_refine_md(key, r):
     L = [f"# {key} — refinement", "", f"verdict: {r['verdict']}   accepted: {r.get('_accepted', False)}", "", r.get("summary", ""), ""]
+    if ignored_note(key, r): L += [ignored_note(key, r), ""]
     if r.get("questions"):
         L += ["## Questions"] + [f"{q['n']}. [{q['to']}] {q['question']}  — _{q.get('why','')}_" for q in r["questions"]] + [""]
     if proposed_edits(r):
@@ -475,9 +476,57 @@ def render_refine_md(key, r):
     if r.get("suggested_split"): L += ["## Suggested split"] + [f"- {x}" for x in r["suggested_split"]] + [""]
     return "\n".join(L)
 
+ADDRESSEES = ("reporter", "tech-lead", "platform")   # later checks compare with these exact strings
+
+def question_number(n):
+    """A question's number as an int, or None: a non-negative int (not a bool) or a short string of 0-9 digits."""
+    if isinstance(n, bool): return None
+    if isinstance(n, int): return n if n >= 0 else None
+    return int(n.strip()) if isinstance(n, str) and re.fullmatch(r"[0-9]{1,9}", n.strip()) else None   # not isdigit: "²" passes it
+
+def number_arg(a):
+    """The N in `forge refine|plan answer KEY N "..."`, or stop."""
+    n = question_number(a)
+    return n if n is not None else die(f"the question number must be digits 0-9, not {a!r}")
+
+def clean_questions(r, fresh=False):
+    """Questions forge can use. Entries that are not usable at all (not an object; no number; no addressee or text) move to
+    r["_ignored"], kept in refine.json, never deleted; a questions value that is not a list (and not empty) moves there whole.
+    fresh (straight from the model) gets the full check as well: forge's own _ fields are dropped first, so ticket text cannot
+    steer the refiner into marking a question posted or answered, an edit applied, or the refinement accepted; the addressee
+    must be one forge knows; the number is stored as an int; a repeated number (a numbering slip, not bad content) gets the
+    next free one. Stored data is otherwise left as it is: it may already be posted, answered and fed to the planner."""
+    if fresh:
+        for k in [k for k in r if k.startswith("_")]: del r[k]
+        if isinstance(r.get("proposed_edits"), list):
+            r["proposed_edits"] = [{k: v for k, v in e.items() if not k.startswith("_")} if isinstance(e, dict) else e for e in r["proposed_edits"]]
+    raw = r.get("questions") or []
+    if not isinstance(raw, list): r["_questions_not_a_list"] = True; r.setdefault("_ignored", []).append(raw); raw = []
+    ok, bad = [], []
+    for q in raw:
+        if fresh and isinstance(q, dict): q = {k: v for k, v in q.items() if not k.startswith("_")}
+        n = question_number(q.get("n")) if isinstance(q, dict) else None
+        usable = n is not None and all(isinstance(q.get(f), str) and q[f].strip() for f in ("to", "question"))
+        if not usable or (fresh and q["to"] not in ADDRESSEES): bad.append(q); continue
+        ok.append(dict(q, n=n) if fresh else q)
+    if fresh:
+        free, seen = max((q["n"] for q in ok), default=0) + 1, set()
+        for q in ok:
+            if q["n"] in seen: q["n"] = free; free += 1
+            seen.add(q["n"])
+    if bad: r.setdefault("_ignored", []).extend(bad)
+    r["questions"] = ok
+    return r
+
+def ignored_note(key, r):
+    n = len(r.get("_ignored") or []) - (1 if r.get("_questions_not_a_list") else 0)
+    what = ([f"ignored {n} malformed question(s)"] if n > 0 else []) + \
+           (["ignored the refiner's questions: the questions were not a list"] if r.get("_questions_not_a_list") else [])
+    return "; ".join(what) + f" (kept under _ignored in refine.json; the refiner's raw output is in logs/refine-{key}.log)" if what else ""
+
 def load_refine(c, key):
     p = refine_path(c, key, "refine.json")
-    return json.loads(p.read_text()) if p.exists() else None
+    return clean_questions(json.loads(p.read_text())) if p.exists() else None
 
 def save_refine(c, key, r):
     d = plans_dir(c) / key; d.mkdir(exist_ok=True)
@@ -582,7 +631,7 @@ def cmd_refine(args):
     if not args: die("usage: forge refine COS-123 | show KEY | post KEY | accept KEY | answer KEY [--auto]")
     c = cfg(); sub = args[0]
     if sub == "answer":
-        if len(args) >= 4 and args[2].isdigit(): direct_answer(c, args[1], int(args[2]), args[3], "refine"); return
+        if len(args) >= 4 and not args[2].startswith("--"): direct_answer(c, args[1], number_arg(args[2]), args[3], "refine"); return
         refine_answer(c, args[1], "--auto" in args); return
     if sub in ("show", "post", "accept"):
         key = args[1]; r = load_refine(c, key) or die(f"no refinement for {key}; run `forge refine {key}` first")
@@ -590,6 +639,7 @@ def cmd_refine(args):
         if sub == "accept":
             r["_accepted"] = True; r["_accepted_at"] = now(); save_refine(c, key, r); print(f"{key} accepted as READY"); return
         if sub == "post":
+            if ignored_note(key, r): print(ignored_note(key, r))
             qs = [q for q in r.get("questions", []) if q["to"] != "tech-lead" and not q.get("_posted")]; refused = False
             if not qs: print("no reporter/platform questions left to post")
             else:
@@ -628,12 +678,18 @@ def cmd_refine(args):
     (LOGS / f"refine-{key}.log").write_text(res.stdout + "\n--- stderr ---\n" + res.stderr)
     if res.returncode != 0: die(f"refiner failed, see logs/refine-{key}.log")
     ledger_record("refiner", model, key, res.stdout)
-    r = extract_json(json.loads(res.stdout).get("result", ""))
+    try:
+        out = json.loads(res.stdout)
+        r = extract_json(out["result"]) if isinstance(out, dict) and isinstance(out.get("result"), str) else None
+    except ValueError: r = None
+    if not isinstance(r, dict): die(f"the refiner's reply holds no JSON object; see logs/refine-{key}.log")
+    clean_questions(r, fresh=True)
     prev = load_refine(c, key) or {}
     r["_accepted"] = False; r["_runs"] = prev.get("_runs", 0) + 1; r["_updated"] = now()
     save_refine(c, key, r)
     print(render_refine_md(key, r))
-    nxt = f"forge refine answer {key}   (tech lead drafts, you confirm)" if r.get("questions") else f"forge refine accept {key}"
+    nxt = (f"forge refine answer {key}   (tech lead drafts, you confirm)" if r.get("questions") else
+           f"forge refine {key}   (questions were ignored: read the log, or refine again)" if ignored_note(key, r) else f"forge refine accept {key}")
     print(f"→ {nxt}   |   forge refine accept {key}   |   forge next {key} does the whole chain")
 
 # ---------------------------------------------------------------- tech lead: answers to refiner / planner questions
@@ -785,6 +841,9 @@ def cmd_next(args):
         if rnd == 0 and r0 and r0.get("_accepted"): print(f"{key} already accepted as READY; skipping refine"); break
         cmd_refine([key])
         r = load_refine(c, key)
+        if ignored_note(key, r):   # one of them may be the blocking one: the owner decides, before more paid runs
+            print(f"stopping: {ignored_note(key, r)}\nnext: read them, then forge refine accept {key} && forge plan {key}, or forge next {key} to refine again")
+            return
         if r.get("verdict") == "READY" and not [q for q in r.get("questions", []) if q["to"] != "tech-lead"]:
             break
         if not refine_answer(c, key, auto): print("stopping: a refinement question needs you"); return
@@ -792,7 +851,7 @@ def cmd_next(args):
     r = load_refine(c, key)
     if r.get("verdict") != "READY":
         qs = r.get("questions", [])
-        print(f"stopping: still NOT_READY after {rnd+1} round(s); {len(qs)} open question(s), all answered in comments" if all(q.get("_answered") for q in qs) else f"stopping: still NOT_READY after {rnd+1} round(s)")
+        print(f"stopping: still NOT_READY after {rnd+1} round(s); {len(qs)} open question(s), all answered in comments" if qs and all(q.get("_answered") for q in qs) else f"stopping: still NOT_READY after {rnd+1} round(s)")
         print(f"next: forge refine show {key}   (what it still wants)")
         print(f"      forge refine accept {key} && forge plan {key}   (the questions are answered or waivable: proceed)")
         print(f"      edit the issue description to fold the answers in, then forge next {key}   (the refiner wants it in the description)")
@@ -1185,7 +1244,7 @@ def cmd_plan(args):
     if sub == "show":
         print((plans_dir(c) / args[1] / "plan.md").read_text()); return
     if sub == "answer":
-        if len(args) >= 4 and args[2].isdigit(): direct_answer(c, args[1], int(args[2]), args[3], "plan"); return
+        if len(args) >= 4 and not args[2].startswith("--"): direct_answer(c, args[1], number_arg(args[2]), args[3], "plan"); return
         plan_answer(c, args[1], "--auto" in args); return
     if sub == "revise":
         key, fb = args[1], args[2]
