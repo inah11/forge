@@ -69,7 +69,7 @@ class TutorialTest(unittest.TestCase):
 
     def published_files(self):
         self.publish.assert_called_once()
-        return sorted(self.publish.call_args.args[3])
+        return sorted(self.publish.call_args.args[4])
 
     def model_call(self):
         self.model.assert_called_once()
@@ -149,12 +149,12 @@ class TutorialTest(unittest.TestCase):
         self.assertFalse((self.repo / "docs/forge/8").exists())
         self.assertFalse(any(PR8 in line for line in self.sh_calls))
         self.assertEqual(self.published_files(), ["docs/forge/7/tutorial.md"])
-        self.assertEqual(self.publish.call_args.args[2], "forge/7-tutorial")
+        self.assertEqual(self.publish.call_args.args[2:4], ("7", "forge/7-tutorial"))
 
     # f
     def test_audit_false_means_no_tutorial_at_ticket_close(self):
         self.c["audit"] = False
-        with mock.patch.object(self.forge, "run_gate", lambda cmd, cwd: ("green", "")):
+        with mock.patch.object(self.forge, "run_gate", lambda cmd, cwd: ("green", "")), mock.patch("builtins.input", return_value="y"):
             self.quiet(self.forge.ticket_close, self.c, "7")
         self.model.assert_not_called()
         self.publish.assert_not_called()
