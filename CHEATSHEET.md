@@ -24,7 +24,7 @@ Refines, has the tech lead draft answers (Enter accepts, type to override, `h` l
 ```
 forge refine post 3
 ```
-Posts the reporter questions as one comment (asks first), then shows each ticket edit the refiner proposed as a diff, with hidden characters and HTML comments made visible. `y` applies it; anything else skips it. The refiner itself can only read the tracker.
+Posts the reporter questions as one comment (asks first), then shows each ticket edit the refiner proposed as a diff of exactly what would be written, with hidden characters and HTML comments made visible. An edit that adds hidden content is not offered; for the rest `y` applies it and anything else skips it. The refiner itself can only read the tracker.
 
 ```
 forge plan approve 3
