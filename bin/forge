@@ -579,9 +579,11 @@ def cmd_refine(args):
             qs = [q for q in r.get("questions", []) if q["to"] != "tech-lead" and not q.get("_posted")]
             if not qs: print("no reporter/platform questions left to post")
             else:
-                body = "Refinement questions before this is picked up:\n" + "\n".join(f"{q['n']}. ({q['to']}) {q['question']}" for q in qs)
-                print(body)
-                if input("\nPost this comment to the tracker? [y/N] ").strip().lower() != "y": print("not posted")
+                body = redact(c, "Refinement questions before this is picked up:\n" + "\n".join(f"{q['n']}. ({q['to']}) {q['question']}" for q in qs))
+                print(reveal(body))   # exactly what jira_comment posts, hidden content marked
+                if hidden_parts(body): print("!! the questions hold hidden content (marked above as <U+...> or [HTML COMMENT: ...]); not posted. "
+                                             "If you want them on the ticket, post them yourself.")
+                elif input("\nPost this comment to the tracker? [y/N] ").strip().lower() != "y": print("not posted")
                 else:
                     jira_comment(c, key, body)
                     for q in qs: q["_posted"] = now()
@@ -2555,7 +2557,7 @@ Nothing runs until approve.""",
 refine KEY     refiner re-reads the ticket and says READY or NOT_READY with questions (reporter = you; tech-lead = sourced by the tech lead)
 answer KEY     tech lead drafts answers; you confirm (Enter accept, type your own, h keep for later, q stop); posted on the issue
 answer KEY N "text"   answer question N yourself; posted and marked, no agents run. Use it for the ones you kept with h.
-post KEY       posts the reporter/platform questions as one comment (asks first), then walks the refiner's proposed ticket edits: a diff of exactly what would be written against the current title or description, hidden characters and HTML comments shown; an edit that adds hidden content is never offered; the rest are applied only on y
+post KEY       posts the reporter/platform questions as one comment (asks first; not offered if they hold hidden content), then walks the refiner's proposed ticket edits: a diff of exactly what would be written against the current title or description, hidden characters and HTML comments shown; an edit that adds hidden content is never offered; the rest are applied only on y
 accept KEY     mark READY so plan can run (forge next does this itself)
 Comments headed "Answers to refinement questions" count as part of the description on the next run.
 The refiner may run only the tracker read command (gh issue view <key> [--comments] -R <repo>, or the twg view equivalent); the guard refuses anything else, so it can never write to the tracker itself.""",
