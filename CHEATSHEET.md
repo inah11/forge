@@ -19,7 +19,7 @@ Forge has its own login, separate from the `claude` in your shell. Sign in once 
 ```
 forge next 3
 ```
-Refines, has the tech lead draft answers (Enter accepts, type to override, `h` leaves it for you, `q` stops), re-refines, plans, walks you through planner questions. Stops at the plan.
+Refines, has the tech lead draft answers (Enter accepts, type to override, `h` leaves it for you, `q` stops; a draft holding hidden content cannot be accepted, type your own), re-refines, plans, walks you through planner questions. Stops at the plan.
 
 ```
 forge refine post 3
