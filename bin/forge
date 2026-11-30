@@ -34,7 +34,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import difflib, json, os, random, re, shlex, shutil, subprocess, sys, time, unicodedata, urllib.request
+import difflib, json, os, random, re, shlex, shutil, subprocess, sys, tempfile, time, unicodedata, urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -181,14 +181,161 @@ def reviewer_model(c, worker_model):
     if worker_model == tiers[1]: return tiers[2], False
     return (tiers[1] if tiers[1] != worker_model else tiers[0]), True
 
-def claude_cmd(c, prompt_file, settings, allowed, max_turns, model=None, extra=()):
-    cmd = ["claude", "-p", "--output-format", "json", "--max-turns", str(max_turns),
-           "--permission-mode", "acceptEdits", "--settings", str(settings),
-           "--allowedTools", ",".join(allowed),
-           "--append-system-prompt", Path(prompt_file).read_text()]
+# ---------------------------------------------------------------- isolation: agent commands and the test gate run sandboxed
+# Agents: Claude Code's own sandbox, set through --settings. Test and lint gate: Anthropic's sandbox runtime, srt.
+# Both: your home folder unreadable except what is listed, writes confined, network only to listed domains.
+
+SRT_VERSION = "0.0.83"   # the tested version
+SRT_INSTALL = f"npm install -g @anthropic-ai/sandbox-runtime@{SRT_VERSION}"
+SANDBOX_KEYS = ("domains", "local_network", "deny_read", "allow_read", "env", "files", "copy")
+
+def isolation(c):
+    v = c.get("isolation", "sandbox")
+    if v in ("sandbox", "off"): return v
+    if v == "user": die('isolation "user" (a separate macOS user) is not available yet; use "sandbox" (the default) or "off"')
+    die(f'forge.json isolation must be "sandbox" (the default) or "off", not {v!r}')
+
+def sandbox_config(c):
+    s = {k: v for k, v in (c.get("sandbox") or {}).items() if not k.startswith("_")}
+    unknown = sorted(set(s) - set(SANDBOX_KEYS))
+    if unknown: die(f"forge.json sandbox: unknown key(s) {', '.join(unknown)} (known: {', '.join(SANDBOX_KEYS)})")
+    return s
+
+def sandbox_home():
+    """The one folder sandboxed code may write besides its worktree: tool caches, and HOME for the test gate."""
+    p = ROOT / "sandbox" / "home"; p.mkdir(parents=True, exist_ok=True)
+    return p.resolve()
+
+def _real(p): return str(Path(os.path.expanduser(str(p))).resolve())
+
+def _tilde(text): return str(text).replace("~/", os.path.expanduser("~") + "/")
+
+def java_options():
+    """Java ignores HOME and TMPDIR: point its home and temp folders into the sandbox home too."""
+    h = sandbox_home()
+    return f'"-Duser.home={h}" "-Djava.io.tmpdir={h / "tmp"}"'
+
+def sandbox_gitconfig():
+    p = _inside_sandbox_home("gitconfig"); p.write_text("[core]\n\texcludesFile = /dev/null\n")
+    return p
+
+def sandbox_env(c):
+    """Tool caches inside the sandbox home, so sandboxed code never writes yours, plus forge.json sandbox.env."""
+    h = sandbox_home()
+    env = {"npm_config_cache": str(h / "npm"), "GRADLE_USER_HOME": str(h / "gradle"), "ANDROID_USER_HOME": str(h / "android"),
+           "JAVA_TOOL_OPTIONS": java_options(), "GIT_CONFIG_GLOBAL": str(sandbox_gitconfig())}   # yours is unreadable: git would stop
+    env.update({k: _tilde(v) for k, v in sandbox_config(c).get("env", {}).items()})
+    return env
+
+def git_common_dir(work):
+    """Where the working folder's history lives. A worktree's .git is a file pointing into the main checkout's .git."""
+    for d in [Path(work)] + list(Path(work).parents):
+        dot = d / ".git"
+        if dot.is_dir(): return dot
+        if dot.is_file():
+            own = d / dot.read_text().split("gitdir:", 1)[-1].strip()
+            common = own / "commondir"
+            return own / common.read_text().strip() if common.exists() else own
+    return None
+
+def sandbox_paths(c, cwd, also_read=()):
+    """(deny_read, allow_read): your home and forge's login are unreadable; the working folder, its git data, the sandbox home,
+    folders handed to the agent and sandbox.allow_read are opened again."""
+    s = sandbox_config(c); home = _real("~"); work = _real(cwd)
+    if home == work or Path(work) in Path(home).parents: die(f"{work} holds your home folder; forge will not open it to sandboxed code")
+    git = [_real(g) for g in [git_common_dir(work)] if g]
+    deny = [home, _real(account_dir(c))] + [_real(p) for p in s.get("deny_read", [])]
+    allow = [work] + git + [str(sandbox_home())] + [_real(p) for p in also_read] + [_real(p) for p in s.get("allow_read", [])]
+    return list(dict.fromkeys(deny)), list(dict.fromkeys(allow))
+
+def _inside_sandbox_home(rel):
+    """sandbox_home()/rel for forge to write. Sandboxed code can plant symlinks there, so every one on the way is removed."""
+    parts = Path(rel).parts
+    if not parts or Path(rel).is_absolute() or ".." in parts: die(f"forge.json sandbox: {rel!r} must be a path inside the sandbox home")
+    p = sandbox_home()
+    for part in parts:
+        p = p / part
+        if p.is_symlink(): p.unlink()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+def fill_sandbox_home(c):
+    """sandbox.copy {source: path}: copy what is missing (a downloaded toolchain, say). sandbox.files {path: text}: write."""
+    s = sandbox_config(c)
+    _inside_sandbox_home("tmp").mkdir(exist_ok=True)
+    for src, rel in s.get("copy", {}).items():
+        dest = _inside_sandbox_home(rel); src = Path(_real(src))
+        if not src.exists(): continue
+        if not dest.exists(): shutil.copytree(src, dest, symlinks=True) if src.is_dir() else shutil.copy2(src, dest); continue
+        if src.is_dir() and dest.is_dir():
+            for child in src.iterdir():
+                to = _inside_sandbox_home(Path(rel) / child.name)
+                if to.exists(): continue
+                shutil.copytree(child, to, symlinks=True) if child.is_dir() else shutil.copy2(child, to)
+    for rel, text in s.get("files", {}).items():
+        _inside_sandbox_home(rel).write_text(_tilde(text))
+
+def hook_settings():
+    guard = str(ROOT / "bin" / "guard.py")
+    return {"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+                                      "hooks": [{"type": "command", "command": f"python3 {shlex.quote(guard)}"}]}]}}
+
+def agent_settings(c, settings_file, cwd, add_dirs=(), unsandboxed=()):
+    """The settings one agent runs with: the guard hook, and the sandbox unless isolation is off. unsandboxed: command patterns
+    that run outside it (only the refiner's tracker read, which the guard also pins to the exact command)."""
+    p = Path(settings_file)
+    st = json.loads(p.read_text()) if p.exists() else hook_settings()
+    if isolation(c) == "off": return st
+    s = sandbox_config(c); deny, allow = sandbox_paths(c, cwd, add_dirs)
+    st["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False,
+                     "network": {"allowedDomains": list(s.get("domains", [])), "strictAllowlist": True,
+                                 "allowLocalBinding": bool(s.get("local_network", False))},
+                     "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [str(sandbox_home())]}}
+    if unsandboxed: st["sandbox"]["excludedCommands"] = list(unsandboxed)
+    st.setdefault("permissions", {})["blockReadsOutsideWorkingDirectories"] = True   # the Read tool, which the sandbox does not cover
+    return st
+
+def srt_problem(settings=None, env=None):
+    """Why the gate's sandbox cannot start, or None. With a settings file, tries to start it."""
+    if not shutil.which("srt"): return f"srt (the sandbox runtime) is not installed. Install it: {SRT_INSTALL}"
+    if settings is None: return None
+    r = subprocess.run(["srt", "-s", str(settings), "-c", "true"], text=True, capture_output=True, env=env)
+    return None if r.returncode == 0 else f"srt could not start the sandbox: {(r.stderr or r.stdout).strip()[-400:]}"
+
+def run_sandboxed(c, cmd, cwd, env):
+    """Run a shell command under srt. Returns (CompletedProcess, None), or (None, why) when it could not be sandboxed, in which
+    case nothing ran."""
+    why = srt_problem()
+    if why: return None, why
+    fill_sandbox_home(c)
+    h = sandbox_home(); env = dict(env, HOME=str(h))
+    deny, allow = sandbox_paths(c, cwd); s = sandbox_config(c)
+    box = {"network": {"allowedDomains": list(s.get("domains", [])), "deniedDomains": [], "allowLocalBinding": bool(s.get("local_network", False))},
+           "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [_real(cwd), str(h)], "denyWrite": []}}
+    fd, path = tempfile.mkstemp(prefix="gate-", suffix=".json", dir=h.parent)   # outside what the sandbox may write
+    try:
+        with os.fdopen(fd, "w") as f: json.dump(box, f)
+        why = srt_problem(path, env)
+        if why: return None, why
+        # TMPDIR is set inside the sandbox only: srt keeps its own sockets in the usual one, where paths are short enough
+        # srt sets JAVA_TOOL_OPTIONS (its proxy agent) for the command, so forge's Java options are appended there
+        inside = (f"export TMPDIR={shlex.quote(str(h / 'tmp'))}\n"
+                  f'export JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}}"{shlex.quote(" " + java_options())}\n{cmd}')
+        return subprocess.run(["srt", "-s", path, "-c", inside], cwd=cwd, text=True, capture_output=True, env=env), None
+    finally: Path(path).unlink(missing_ok=True)
+
+def claude_cmd(c, prompt_file, settings, allowed, max_turns, model=None, extra=(), cwd=None, unsandboxed=()):
+    """The one place an agent's command line is built. cwd: the folder the agent will run in."""
+    if isolation(c) != "off": fill_sandbox_home(c)   # the agent's own test runs need the same toolchain files as the gate
+    extra = list(extra)
+    add_dirs = [extra[i + 1] for i, a in enumerate(extra[:-1]) if a == "--add-dir"]
+    cmd = ["claude", "-p", "--output-format", "json", "--max-turns", str(max_turns), "--permission-mode", "acceptEdits",
+           "--settings", json.dumps(agent_settings(c, settings, cwd or c["repo"], add_dirs, unsandboxed)),
+           "--allowedTools", ",".join(allowed)]
+    if isolation(c) != "off": cmd += ["--setting-sources", "user"]   # a repo's own settings must not loosen the sandbox
+    if prompt_file: cmd += ["--append-system-prompt", Path(prompt_file).read_text()]
     if model: cmd += ["--model", model]
-    cmd += list(extra)
-    return cmd
+    return cmd + extra
 
 def cross_repo(c):
     """(--add-dir flags, a note for the prompt) so refiner, tech lead and planner can read every mapped repo, not just the one they run in. Workers never get this."""
@@ -243,6 +390,7 @@ def agent_env(c):
     A paid-vendor key must never reach an agent; the owner runs live tests. Extra names via forge.json strip_env; keep_env whitelists."""
     keep = set(c.get("keep_env", [])); extra = set(c.get("strip_env", []))
     env = {k: v for k, v in os.environ.items() if k in keep or not (SECRET_ENV.search(k) or k in extra)}
+    if isolation(c) != "off": env.update(sandbox_env(c))
     env["CLAUDE_CONFIG_DIR"] = str(account_dir(c))
     return sdk_env(env)
 
@@ -696,11 +844,13 @@ def cmd_refine(args):
     allowed = ["Read", "Glob", "Grep", "LS"] + ([f"Bash({read[0]}:*)"] if read else [])
     model = (c.get("models") or {}).get("refiner", "sonnet")
     xflags, xnote = cross_repo(c)
-    cmd = claude_cmd(c, PROMPTS / "refiner.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags)
+    refiner_cmd = lambda cwd: claude_cmd(c, PROMPTS / "refiner.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags, cwd=cwd,
+                                         unsandboxed=[f"{read[0]} *"] if read else [])   # the tracker read needs your login
     body = (f"TICKET {key}:\n\n{ticket}\n\n{xnote}\n\n" +
             (f"Tracker read command for linked issues (the only command you may run; anything else is refused): {read[1]}" if read else "Tracker read command: (none; you may not run commands)"))
     m = re.search(r"^repo:\s*([\w-]+)", ticket, re.M)
     _, rpath, _, _ = repo_for(c, m.group(1) if m else None)
+    cmd = refiner_cmd(rpath)
     env = agent_env(c); env["FORGE_BASH_ONLY"] = read[2] if read else ""   # the guard refuses every other Bash command
     print(f"refining with {model} in {rpath}…", flush=True)
     res = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=env)
@@ -742,7 +892,7 @@ def techlead_answers(c, key, ticket_text, questions, rpath):
     model = model_for(c, "tech_lead")
     allowed = ["Read", "Glob", "Grep", "LS", "WebSearch", "WebFetch"]
     xflags, xnote = cross_repo(c)
-    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags)
+    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags, cwd=rpath)
     body = (f"MODE ANSWER\n\nTICKET {key}:\n{ticket_text}\n\n{xnote}\n\nQUESTIONS:\n" + json.dumps(questions, indent=2) +
             "\n\n" + decisions_context(c, ticket_text, rpath))
     print(f"tech lead ({model}) drafting answers to {len(questions)} question(s)…", flush=True)
@@ -899,7 +1049,7 @@ def disc_dir(c, project):
     d = plans_dir(c) / "_discovery" / project; d.mkdir(parents=True, exist_ok=True); return d
 
 def run_role(c, role, prompt_file, body, model, cwd=None, ref=""):
-    cmd = claude_cmd(c, PROMPTS / prompt_file, REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 30, model)
+    cmd = claude_cmd(c, PROMPTS / prompt_file, REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 30, model, cwd=cwd or c["repo"])
     print(f"  {role} ({model})…", flush=True)
     r = subprocess.run(cmd, input=body, cwd=cwd or c["repo"], text=True, capture_output=True, env=agent_env(c))
     (LOGS / f"discover-{role}-{datetime.now():%m%d-%H%M%S}.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
@@ -1051,7 +1201,7 @@ def cmd_backlog_resolve(c, project, doc_override=None):
             if a == "?":
                 model = (c.get("models") or {}).get("discover_challenger", "sonnet")
                 body = f"DOCUMENT:\n{doc}\n\nYou previously raised this item:\n{json.dumps(it, indent=1)}\n\nIn at most 8 lines: why it matters for THIS project, what breaks if ignored, and the smallest concrete decision the human could make to close it. Cite D/P/Q ids. No JSON, plain text."
-                cmd = ["claude", "-p", "--output-format", "json", "--max-turns", "1", "--permission-mode", "acceptEdits", "--settings", str(REVIEWER_SETTINGS), "--allowedTools", "Read", "--model", model]
+                cmd = claude_cmd(c, None, REVIEWER_SETTINGS, ["Read"], 1, model, cwd=c["repo"])
                 r = subprocess.run(cmd, input=body, cwd=c["repo"], text=True, capture_output=True, env=agent_env(c))
                 ledger_record("challenger", model, f"{project}:resolve", r.stdout)
                 try: print("      " + json.loads(r.stdout).get("result", "").strip().replace("\n", "\n      "))
@@ -1187,9 +1337,7 @@ def cmd_init(_):
     if not shutil.which("claude"): die("claude CLI not found on PATH (npm i -g @anthropic-ai/claude-code)")
     if not shutil.which("git"): die("git not found")
     c = cfg()
-    guard = str(ROOT / "bin" / "guard.py")
-    hooks = {"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
-                                       "hooks": [{"type": "command", "command": f"python3 {shlex.quote(guard)}"}]}]}}
+    hooks = hook_settings()
     WORKER_SETTINGS.parent.mkdir(exist_ok=True)
     WORKER_SETTINGS.write_text(json.dumps(hooks, indent=2))
     REVIEWER_SETTINGS.write_text(json.dumps(hooks, indent=2))
@@ -1250,7 +1398,7 @@ def read_plan(c, key):
 def run_planner(c, ticket_text, prev=None, feedback=None, repo=None):
     stamp = datetime.now().strftime("%m%d-%H%M%S")
     xflags, xnote = cross_repo(c)
-    cmd = claude_cmd(c, PROMPTS / "planner.md", REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 60, model_for(c, "planner"), extra=xflags)
+    cmd = claude_cmd(c, PROMPTS / "planner.md", REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 60, model_for(c, "planner"), extra=xflags, cwd=repo or c["repo"])
     body = f"TICKET:\n\n{ticket_text}\n\n{xnote}"
     if prev: body += f"\n\nPREVIOUS PLAN:\n{json.dumps({k: v for k, v in prev.items() if not k.startswith('_')}, indent=2)}"
     if feedback: body += f"\n\nHUMAN FEEDBACK ON THE PREVIOUS PLAN:\n{feedback}"
@@ -1444,12 +1592,17 @@ def worker_prompt(spec, feedback=None):
 
 ENV_FAILURE_PATTERNS = [r"command not found", r"No such file or directory", r"Could not resolve", r"Could not connect to the Docker daemon",
                         r"Cannot connect to the Docker daemon", r"docker: not found", r"Timed out waiting for the Gradle daemon",
-                        r"Unable to start the daemon process", r"JAVA_HOME is", r"Received status code 5\d\d", r"Connection refused", r"Connection reset"]
+                        r"Unable to start the daemon process", r"JAVA_HOME is", r"Unable to locate a Java Runtime", r"Received status code 5\d\d", r"Connection refused", r"Connection reset"]
 
 def run_gate(cmd, cwd):
     """Run the test or lint command. Returns (status, tail): status in green|red|env."""
     if not cmd: return "green", ""
-    r = subprocess.run(cmd, cwd=cwd, shell=True, text=True, capture_output=True, env=agent_env(cfg()))
+    c = cfg()
+    if isolation(c) == "off":
+        r = subprocess.run(cmd, cwd=cwd, shell=True, text=True, capture_output=True, env=agent_env(c))
+    else:
+        r, why = run_sandboxed(c, cmd, cwd, agent_env(c))
+        if r is None: return "env", f"nothing ran: {why}\n(forge.json \"isolation\": \"off\" runs tests unsandboxed, with your file and network access)"
     out = (r.stdout or "") + "\n" + (r.stderr or "")
     tail = "\n".join(out.strip().splitlines()[-60:])
     if r.returncode == 0: return "green", tail
@@ -1508,7 +1661,7 @@ def start_worker(c, tid, spec, st):
     else: extra = []   # escalated to a new model: fresh session, feedback goes in the prompt
     others = [(n, pth) for n, pth in repos(c).items() if n != rname]
     xflags = [f for n, pth in others for f in ("--add-dir", pth)]
-    cmd = claude_cmd(c, PROMPTS / "worker.md", WORKER_SETTINGS, allowed_for_worker(c), c["worker_max_turns"], model, list(extra) + xflags)
+    cmd = claude_cmd(c, PROMPTS / "worker.md", WORKER_SETTINGS, allowed_for_worker(c), c["worker_max_turns"], model, list(extra) + xflags, cwd=str(wt))
     xnote = ("\n\nOTHER REPOS, READ-ONLY (Read/Grep only; never run commands against them, never edit them; their state on main is current): " + "; ".join(f"{n} = {pth}" for n, pth in others)) if others else ""
     prompt = worker_prompt(spec, feedback) + f"\n\nTest command: {test_cmd}" + (f"\nLint command: {lint_cmd}" if lint_cmd else "") + xnote
     log = open(task_dir(tid) / "worker.log", "a")
@@ -1576,7 +1729,7 @@ def reap(c, tid, spec, st):
         set_state(tid, "queued", red_rounds=red); print(f"↺ {tid}: tests red, back to {st.get('model')} (red round {red}, no escalation)"); return
     rmodel, forced_high = reviewer_model(c, st.get("model"))
     set_state(tid, "reviewing"); print(f"⋯ {tid}: gate green, tech-lead review by {rmodel}" + (" (opus work: human review forced)" if forced_high else ""))
-    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed_for_reviewer(c, test_cmd, lint_cmd), 25, rmodel)
+    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed_for_reviewer(c, test_cmd, lint_cmd), 25, rmodel, cwd=str(wt))
     body = f"MODE REVIEW\n\nSPEC:\n{json.dumps(spec, indent=2)}\n\nWORKER SUMMARY:\n{summary}\n\nTest command: {test_cmd}\nLint command: {lint_cmd or '(none)'}\n\nDIFF:\n{diff[:120000]}"
     r = subprocess.run(cmd, input=body, cwd=wt, text=True, capture_output=True, env=agent_env(c))
     (task_dir(tid) / "reviewer.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
@@ -1783,6 +1936,15 @@ def doctor_check(name):
     def wrap(fn): DOCTOR_CHECKS[name] = fn; return fn
     return wrap
 
+@doctor_check("sandbox")
+def _d_sandbox(c, ctx):
+    if isolation(c) == "off":
+        return [(False, "isolation is off: agents and tests run with your file and network access", 'remove "isolation" from forge.json (the default is "sandbox")')]
+    why = srt_problem()
+    if why: return [(False, "sandbox: " + why, SRT_INSTALL)]
+    v = (subprocess.run(["srt", "--version"], capture_output=True, text=True).stdout or "").strip()
+    return [(v == SRT_VERSION, f"sandbox on (srt {v}, tested {SRT_VERSION})", SRT_INSTALL)]
+
 @doctor_check("tools")
 def _d_tools(c, ctx):
     out = []
@@ -1860,7 +2022,7 @@ def run_doctor(c, names, ctx=None, quiet=False):
 
 def cmd_doctor(args):
     """forge doctor [check ...]: environment preflight with a fix per failure. Default: tools, loop, repos (+ android_device, local_server, docker when named)."""
-    c = cfg(); names = [a for a in args if not a.startswith("-")] or ["tools", "account", "loop", "repos"]
+    c = cfg(); names = [a for a in args if not a.startswith("-")] or ["tools", "account", "sandbox", "loop", "repos"]
     ctx = {"base_url": args[args.index("--base-url") + 1]} if "--base-url" in args else {}
     failed, _ = run_doctor(c, names, ctx)
     print("doctor: all good" if not failed else f"doctor: {len(failed)} problem(s) above")
@@ -2489,7 +2651,7 @@ def write_tutorial(c, key, rpath, audit_md):
         except (Exception, SystemExit): plan = "(no plan.json)"
         body = f"AUDIT:\n{audit_md}\n\nPLAN:\n{plan}\n\nDIFF:\n{ticket_diff(c, key)}"
         cmd = claude_cmd(c, PROMPTS / "tutorial.md", REVIEWER_SETTINGS, [], 5, model,
-                         extra=["--tools", "", "--strict-mcp-config"])   # it gets everything on stdin: no tools, no MCP servers
+                         extra=["--tools", "", "--strict-mcp-config"], cwd=rpath)   # it gets everything on stdin: no tools, no MCP servers
         r = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=agent_env(c), timeout=TUTORIAL_TIMEOUT_S)
         raw = (r.stdout or "") + "\n--- stderr ---\n" + (r.stderr or "")
         ledger_record("tutorial", model, key, r.stdout)
@@ -2552,6 +2714,7 @@ def status_note(tid, spec, st, by_id):
 
 def cmd_status(args):
     c = cfg(); rows = all_tasks(); counts = {}
+    if isolation(c) == "off": print('WARNING: isolation is off: agents and tests run with your file and network access (forge.json "isolation")')
     order = plan_order(c)
     def key(row):
         tid, spec, _ = row; k = spec.get("ticket") or tid.split("--")[0]
@@ -2901,7 +3064,7 @@ close KEY --superseded-by NEW --reason "..."
   "rm": "forge rm <id>\nDelete a task nothing came out of (queued, failed, owner): stops its worker if running, removes worktree and branch, deletes the task. Approved or needs_human tasks are refused; reject or approve those.",
   "discover": "forge discover <decisions.md> --project NAME | answer NAME\nProduct-team pass over a decisions document: questions first, then backlog, ADRs, tests and costs. Optional; see README.",
   "backlog": "forge backlog render|show|resolve|approve NAME\nResolve walks challenger findings into decisions; approve creates the issues, tickets/ and CLAUDE.md.",
-  "init": "forge init\nChecks claude and git, writes the worker settings and guard hook.",
+  "init": "forge init\nChecks claude and git, writes the worker settings and guard hook. Agents and the test gate run sandboxed unless forge.json sets isolation to off (README, Isolation).",
   "login": "forge login [--email ADDR] [--force]\nSigns forge in to the Claude account its agents use (workers, tech lead, planner, refiner, gate). Forge keeps that login in its own config directory (forge.json claude_home, default <forge>/account), separate from your own claude login, so the account you use in your shell or editor never changes which account forge bills. Switching: forge logout, then forge login. forge's own data (tasks, plans, logs, audits) is independent of the login.",
   "logout": "forge logout\nSigns forge out of its Claude account; your own claude login is untouched.",
   "whoami": "forge whoami\nWhich Claude login forge's agents are using right now.",
@@ -2912,7 +3075,7 @@ Owner steps planned before this existed have no script: it prints their prose st
 Before running anything it checks the script against the repo: every test class a check names must exist, live in a source set forge knows how to run (test, androidTest), have a step that runs that source set marked expect_tests, and an evidence glob that covers its XML. Where the plan got that wrong it proposes the amendments (add the instrumented step, mark expect_tests, retarget the check, add the glob), applies them to this task on your yes, and records that it did.
 --from N resumes at step N keeping the evidence of earlier steps, so a failed device leg is rerun without the unit suite. --base-url overrides the server address (default http://127.0.0.1:8080 over adb reverse). --dry-run prints the commands without running.""",
   "doctor": """forge doctor [check ...] [--base-url URL]
-Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
+Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), sandbox (srt installed; warns when isolation is off), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
   "audit": "At forge ticket close, forge renders docs/forge/<key>/audit.md (refinement, plan, every subtask's models, rounds, verdicts, rejects, false accepts, PRs, owner runs, notional cost), plan.json, owner-run summaries and tutorial.md (the ticket in plain words; see forge help tutorial) into the code repo, shows each file and the closing comment and asks merge? [y/N]; only on y it commits them as you on forge/<key>-audit, opens the PR, squash-merges it and lists it in the closing comment (otherwise nothing is published and the issue stays open). With no files to show it still asks before posting the closing comment. Secrets are masked and links and images become plain text. Set \"audit\": false in forge.json to turn it off; that also skips the tutorial.",
   "tutorial": """forge tutorial <key>
 Regenerates docs/forge/<key>/tutorial.md, shows it, asks merge? [y/N], and on y publishes it as you on forge/<key>-tutorial (PR, squash-merge), for tickets closed before tutorials existed or a tutorial you want redone. The repo must be on the base branch.

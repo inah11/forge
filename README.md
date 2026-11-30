@@ -78,11 +78,75 @@ A worker that cannot make the change writes `NO_CHANGES: <kind>: <detail>` as th
 
 Every agent run (refiner, planner, worker, reviewer, discovery roles) is appended to `finance/ledger.jsonl` with model, tokens and the notional USD Claude Code reports (on a Max seat this is quota, not a bill, but it is the right proxy). `forge finance report` prints spend by role, model and ticket, plus each discovered project's run-cost range, drift and stale facts; `--post` sends it to Slack. The hourly digest carries today's spend; put `forge finance report --post` on a weekly cron for the standing report.
 
+## Isolation: agents and tests run sandboxed
+
+Agents act on text other people write, and the test gate runs code agents have edited. Both run sandboxed by default; nothing needs configuring for that.
+
+| | What runs it | 
+|---|---|
+| Commands agents run (Bash) | Claude Code's built-in sandbox |
+| forge's test and lint gate | Anthropic's sandbox runtime, `srt` |
+
+Inside the sandbox:
+- Your home folder is unreadable (SSH keys, tokens, browser data, forge's own Claude login), except the task's worktree, its git history, forge's sandbox home and what you list in `allow_read`. The agent's Read tool is limited to its working folders the same way.
+- Writes go only to the worktree and `sandbox/home` inside forge (`HOME` for the gate; npm, Gradle and Android caches for both).
+- No network except the domains you list.
+- A repo's own Claude settings are not loaded, so they cannot loosen this.
+- If the sandbox cannot start, nothing runs: the gate reports `env` and says why.
+
+**Prerequisites** (forge does not ship them):
+
+| Platform | Needed |
+|---|---|
+| macOS | `npm install -g @anthropic-ai/sandbox-runtime@0.0.83` (Node 22.12 or later). The sandbox itself is built into macOS. |
+| Linux | the same, plus `bubblewrap`, `socat` and `ripgrep`. Not yet tested with forge. |
+
+`install.sh` offers to install `srt`; `forge doctor` checks it.
+
+**forge.json.** `isolation` is `"sandbox"` (default) or `"off"`; `off` runs everything with your file and network access, and `forge status` and `forge doctor` warn about it. (`"user"`, a separate macOS user, is not available yet.) The `sandbox` keys, all optional:
+
+| Key | Meaning |
+|---|---|
+| `domains` | hosts commands may reach |
+| `local_network` | allow localhost ports (Gradle needs it; it also exposes your local services) |
+| `allow_read` | folders under your home to open, read-only (toolchains, SDKs). Bash and the gate only, not the Read tool. |
+| `deny_read` | further paths to hide, outside your home |
+| `env` | variables for agents and the gate |
+| `copy` | `{"source": "path in sandbox home"}`: copied there when missing |
+| `files` | `{"path in sandbox home": "text"}`: written there |
+
+An npm project:
+```json
+"sandbox": {"domains": ["registry.npmjs.org"], "env": {"PUPPETEER_SKIP_DOWNLOAD": "1"}}
+```
+(The last entry only if a dependency downloads a browser at install time and the tests do not need it.)
+
+A Gradle or Android project on macOS (use your own JDK paths; `/usr/libexec/java_home -V` and `~/.gradle/jdks` list them):
+```json
+"sandbox": {
+  "domains": ["services.gradle.org", "plugins.gradle.org", "plugins-artifacts.gradle.org",
+              "repo.maven.apache.org", "repo1.maven.org", "dl.google.com", "maven.google.com"],
+  "local_network": true,
+  "allow_read": ["~/.gradle/jdks", "~/Library/Android/sdk"],
+  "env": {"JAVA_HOME": "/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home"},
+  "copy": {"~/.gradle/wrapper/dists": "gradle/wrapper/dists"},
+  "files": {"gradle/gradle.properties": "org.gradle.daemon=false\norg.gradle.java.installations.paths=~/.gradle/jdks/<jdk>/Contents/Home\n"}
+}
+```
+`copy` brings in the Gradle distribution you already have, so `github.com`, where its download redirects, need not be allowed.
+
+**What the sandbox does not cover**
+- Tests that need Docker (Testcontainers) fail in it: Docker access would give a test your whole machine. Exclude them from `test_cmd` and run them yourself.
+- The refiner's one tracker read (`gh issue view` / `twg view`) runs outside it, because it needs your login; the guard allows only that exact command.
+- The tech lead's WebFetch and WebSearch are not limited by `domains`.
+- Owner steps (`forge owner run`) run unsandboxed, with your devices and files.
+- Each listed domain can receive data; list only what the build needs.
+
 ## Install (once per machine)
 
 ```
 unzip forge.zip && cd forge
-./install.sh            # asks for the repo path, writes hook settings, sanity-checks claude + git
+./install.sh            # asks for the repo path, writes hook settings, sanity-checks claude + git, offers srt
 export PATH="$PWD/bin:$PATH"
 ```
 

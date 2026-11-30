@@ -7,6 +7,14 @@ chmod +x "$HERE/bin/forge" "$HERE/bin/guard.py"
 command -v claude >/dev/null || { echo "install Claude Code first: npm i -g @anthropic-ai/claude-code && claude login"; exit 1; }
 command -v python3 >/dev/null || { echo "python3 required"; exit 1; }
 
+SRT_PKG="@anthropic-ai/sandbox-runtime@0.0.83"   # must match SRT_VERSION in bin/forge
+if ! command -v srt >/dev/null; then
+  echo "forge runs agents and tests sandboxed, which needs srt ($SRT_PKG)."
+  read -rp "Install it now with npm install -g? [y/N] " ANSWER
+  if [ "$ANSWER" = y ] || [ "$ANSWER" = Y ]; then npm install -g "$SRT_PKG"
+  else echo "Not installed. forge will not run tests until it is, unless forge.json sets \"isolation\": \"off\"."; fi
+fi
+
 if grep -q '/ABSOLUTE/PATH/TO/REPO' "$HERE/forge.json"; then
   read -rp "Absolute path to the repo forge should work on: " REPO
   python3 - "$HERE/forge.json" "$REPO" <<'PY'
