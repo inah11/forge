@@ -497,8 +497,10 @@ def tracker_read(c):
 
 EDIT_FIELDS = {"title": "title", "description": "body"}
 HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)   # an unclosed one too: GitHub hides everything after <!--
-# Markdown GitHub does not render: link reference definitions (e.g. "[//]: # (...)"; not [^1]: footnotes) and links with no text
-HIDDEN_MD = re.compile(r"(?m)^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*\S.*$|(?<!!)\[\]\([^)\n]*\)")
+# Markdown GitHub does not render: link reference definitions (e.g. "[//]: # (...)"; not [^1]: footnotes), at any indent and
+# inside quotes and list items (text is posted as "N. ..." items, where a definition indented under the item stays hidden),
+# and links with no text
+HIDDEN_MD = re.compile(r"(?m)^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)])(?=[ \t]|$))*[ \t]*\[(?!\^)[^\]\n]+\]:[ \t]*\S.*$|(?<!!)\[\]\([^)\n]*\)")
 INVISIBLE = {0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0}   # combining grapheme joiner and letters that render as blank
 
 def hidden_char(ch):
@@ -668,20 +670,20 @@ def answer_walkthrough(questions, proposals, auto=False):
         n = q.get("n", i); p = proposals.get(n) or {}
         qtext = q.get("question") or q
         print(f"\n[{i}/{len(questions)}] ({reveal(str(q.get('to', '?')))}) {reveal(str(qtext))}")
-        prop = p.get("answer")
-        if not isinstance(prop, str) or not prop.strip(): print("  tech lead: no proposal"); left.append((n, qtext)); continue
+        prop = p.get("answer"); prop = prop if isinstance(prop, str) else ""; empty = not prop.strip()
+        if not p or (empty and not p.get("needs_human")): print("  tech lead: no proposal"); left.append((n, qtext)); continue
         tainted = bool(hidden_parts(prop))
-        print(f"  proposed: {reveal(prop)}\n  evidence: {reveal(str(p.get('evidence')))}   confidence: {reveal(str(p.get('confidence')))}")
+        if not empty: print(f"  proposed: {reveal(prop)}\n  evidence: {reveal(str(p.get('evidence')))}   confidence: {reveal(str(p.get('confidence')))}")
         if p.get("needs_human"):
             print(f"  NEEDS YOU: {reveal(str(p.get('human_decision') or 'decision the tech lead cannot source'))}")
         if tainted: print("  !! the proposed answer holds hidden content (marked above as <U+...>, [HTML COMMENT: ...] or [HIDDEN MARKDOWN: ...]); it cannot be accepted")
-        if auto and not tainted and not p.get("needs_human") and p.get("confidence") in ("high", "medium"):
+        if auto and not tainted and not empty and not p.get("needs_human") and p.get("confidence") in ("high", "medium"):
             answers.append((n, prop)); print("  accepted (auto)"); continue
         a = input("  [Enter/a accept | type an answer | h leave for me | q stop] > ").strip()
         if a == "q": break
         if a == "h": left.append((n, qtext)); continue
         if a in ("", "a"):
-            if p.get("needs_human") or tainted: print("  that one needs an answer from you; type it or h"); a = input("  > ").strip()
+            if p.get("needs_human") or tainted or empty: print("  that one needs an answer from you; type it or h"); a = input("  > ").strip()
             else: answers.append((n, prop)); continue
         if a in ("", "h"): left.append((n, qtext)); continue
         answers.append((n, a))
@@ -717,7 +719,7 @@ def direct_answer(c, key, n, text, kind):
     if kind == "refine":
         r = load_refine(c, key) or die(f"no refinement for {key}")
         q = next((q for q in r.get("questions", []) if str(q.get("n")) == str(n)), None) or die(f"no question {n} in {key}'s refinement")
-        if not post_answers(c, key, [(n, text)], "Answer to refinement question (owner):"): return
+        if not post_answers(c, key, [(n, text)], "Answer to refinement question (owner):"): die(f"answer to question {n} held back: it holds hidden content (marked above); nothing posted")
         q["_answered"] = now(); q["_owner_answer"] = text; save_refine(c, key, r)
         open_ = [q["n"] for q in r.get("questions", []) if not q.get("_answered")]
         print(f"{key}: question {n} answered; open: {open_ or 'none'}" + ("" if open_ else f"\nnext: forge refine {key} (re-reads the answers; expect READY) or forge refine accept {key}"))
@@ -725,7 +727,7 @@ def direct_answer(c, key, n, text, kind):
         plan = read_plan(c, key); qs = plan.get("questions") or []
         qs = [q if isinstance(q, dict) else {"n": i + 1, "to": "tech-lead", "question": str(q)} for i, q in enumerate(qs)]
         q = next((q for q in qs if str(q.get("n")) == str(n)), None) or die(f"no question {n} in {key}'s plan")
-        if not post_answers(c, key, [(n, text)], "Answer to planner question (owner):"): return
+        if not post_answers(c, key, [(n, text)], "Answer to planner question (owner):"): die(f"answer to question {n} held back: it holds hidden content (marked above); nothing posted")
         plan["_owner_answers"] = plan.get("_owner_answers", []) + [{"n": n, "answer": text, "t": now()}]
         plan["questions"] = [x for x in qs if str(x.get("n")) != str(n)]; write_plan(c, key, plan, Path(plan["_ticket"]))
         print(f"{key}: planner question {n} answered; open: {[x['n'] for x in plan['questions']] or 'none'}" + ("" if plan["questions"] else f"\nnext: forge plan revise {key} so the planner reads the answers"))
@@ -753,7 +755,9 @@ def plan_answer(c, key, auto=False):
     ticket = Path(plan["_ticket"]).read_text(); rpath = repos(c).get(plan.get("_repo")) or c["repo"]
     props = techlead_answers(c, key, ticket, qs, rpath)
     answers, left = answer_walkthrough(qs, props, auto)
-    answers = post_answers(c, key, answers, "Answers to planner questions (tech lead, confirmed by owner):")   # only these reach the planner
+    posted = post_answers(c, key, answers, "Answers to planner questions (tech lead, confirmed by owner):")   # only these reach the planner
+    left += [(n, q.get("question")) for q in qs for n in [q.get("n")] if n in {a for a, _ in answers} - {a for a, _ in posted}]
+    answers = posted
     if answers:
         fb = "Answers to your questions:\n" + "\n".join(f"{n}. {a}" for n, a in answers)
         plan = run_planner(c, ticket, plan, fb, repo=rpath); plan["_repo"] = read_plan(c, key).get("_repo")
