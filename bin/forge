@@ -409,9 +409,21 @@ def ticket_close(c, key, superseded_by=None, reason=""):
     --superseded-by NEW: owner steps still open are withdrawn (their acceptance criterion moved to NEW); worker subtasks must still be approved."""
     tasks = [(t, s, st) for t, s, st in all_tasks() if s.get("jira") == key]
     if not tasks: die(f"no tasks for {key}")
+    before, approved = {}, []   # state.json of each step withdrawn now, put back unless the owner says yes
+    retry = f"forge ticket close {key}" + (f' --superseded-by {superseded_by} --reason "..."' if superseded_by else "")
+    try: _close(c, key, tasks, superseded_by, reason, before, lambda: approved.append(True), retry)
+    except BaseException:
+        if not approved:
+            for t, text in before.items():
+                if text is None: (task_dir(t) / "state.json").unlink(missing_ok=True)
+                else: (task_dir(t) / "state.json").write_text(text)
+        raise
+
+def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     if superseded_by:
         for t, s, st in tasks:
             if st.get("state") not in ("approved", "withdrawn") and s.get("owner") and not st.get("pr_url"):
+                sp = task_dir(t) / "state.json"; before[t] = sp.read_text() if sp.exists() else None
                 round_log(t, round=0, outcome="withdrawn", superseded_by=superseded_by, reason=reason)
                 set_state(t, "withdrawn", superseded_by=superseded_by, withdrawn=now()); st["state"] = "withdrawn"
                 print(f"{t}: withdrawn, acceptance moved to {superseded_by}")
@@ -431,16 +443,22 @@ def ticket_close(c, key, superseded_by=None, reason=""):
     status, tail = run_gate(test_cmd, rpath)
     if status != "green": print(tail[-2000:]); die(f"{c['base_branch']} is {status}; not closing {key}")
     prs = [st.get("pr_url") for t, s, st in tasks if st.get("pr_url")]
+    wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
+    def closing(prs):
+        """The closing comment with secrets masked, not yet redacted."""
+        body = f"{len(tasks) - len(wd)} subtask(s) merged; {test_cmd} green on {c['base_branch']}.\n" + "\n".join(f"- {p}" for p in prs)
+        if wd:
+            logged = next((x for x in reversed((load(wd[0], "state.json") or {}).get("round_log", [])) if x.get("outcome") == "withdrawn"), {})
+            why = reason or logged.get("reason", "")   # recorded by an earlier close that was approved but did not merge
+            body += f"\n\nWithdrawn, superseded by #{superseded_by or (load(wd[0], 'state.json') or {}).get('superseded_by')}: " + ", ".join(wd) + (f"\nReason: {why}" if why else "")
+        return mask_secrets(body)
     if c.get("audit", True):
         print("writing the audit log into the repo…", flush=True)
-        apr = write_audit(c, key, rpath)
+        apr = write_audit(c, key, rpath, retry=retry, on_yes=on_yes,
+                          show=(f"closing comment for {key} (the audit PR link is added)", redact(c, closing(prs))))
         if apr: prs.append(apr)
-    wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
-    body = f"{len(tasks) - len(wd)} subtask(s) merged; {test_cmd} green on {c['base_branch']}.\n" + "\n".join(f"- {p}" for p in prs)
-    if wd:
-        logged = next((x for x in reversed((load(wd[0], "state.json") or {}).get("round_log", [])) if x.get("outcome") == "withdrawn"), {})
-        reason = reason or logged.get("reason", "")   # given on an earlier close the owner declined to publish
-        body += f"\n\nWithdrawn, superseded by #{superseded_by or (load(wd[0], 'state.json') or {}).get('superseded_by')}: " + ", ".join(wd) + (f"\nReason: {reason}" if reason else "")
+    body = closing(prs)
+    print(f"\nclosing comment:\n{reveal(redact(c, body))}")
     if tracker(c).get("kind") == "github":
         r = sh(gh_prefix(c) + f"gh issue close {shlex.quote(key)} -R {shlex.quote(tracker(c)['repo'])} --comment {shlex.quote(redact(c, body))}", check=False)
         print((r.stdout or r.stderr).strip())
@@ -1606,11 +1624,17 @@ def cmd_loop(args):
 import glob as _glob
 import xml.etree.ElementTree as _ET
 
-# A private key block (PEM, OpenSSH, PGP) to its END line. With no END (cut off), its header and every line after it that is
-# a key line: base64 of any length, a "Proc-Type: ..." style header, or blank. Lines end in a newline or, inside JSON, "\n".
-_KEY_LINE = r'(?:\\r|\r)?(?:\\n|\n)[ \t>|]*(?:[A-Za-z0-9+/=]+(?=\\[rn]|[\r\n"]|$)|[A-Za-z][A-Za-z-]*:[^\n\\"]*|(?=\\[rn]|[\r\n]))'
+# A private key block (PEM, OpenSSH, PGP) to its END line. With no END (cut off), its header and what follows that is key
+# material: on later lines, base64 (a run of 16+, or any length filling the line), "Proc-Type: ..." style headers and blank
+# lines; or long base64 runs on the same line. A line ends in a newline, "\n" inside JSON, or <br>.
+_WS = r'(?:[ \t]|\\t)'
+_BREAK = r'(?:(?:\\r|\r)?(?:\\n|\n)|<br\s*/?>)'
+_END_OF_LINE = r'(?=' + _WS + r'*(?:\\[rn]|[\r\n]|<br|"|$))'
+_B64_RUN = r'[A-Za-z0-9+/=]{16,}[,;.`\']*'
+_KEY_PART = (r'(?:' + _WS + r'*' + _BREAK + r'[ \t>|]*(?:' + _B64_RUN + r'|[A-Za-z0-9+/=]+' + _END_OF_LINE +
+             r'|[A-Za-z][A-Za-z-]*:[^\n\\"<]*|' + _END_OF_LINE + r')|' + _WS + r'+' + _B64_RUN + r')')
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-                         r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:" + _KEY_LINE + r")*)", re.S)
+                         r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|" + _KEY_PART + r"*)", re.S)
 TOKEN_FORMATS = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{30,}"   # GitHub, GitLab, npm
     r"|sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}"                                      # Anthropic, OpenAI, Stripe
@@ -1627,28 +1651,89 @@ def looks_random(s):
     kinds = ["a" if ch.islower() else "A" if ch.isupper() else "0" if ch.isdigit() else "+" for ch in s]
     return sum(a != b for a, b in zip(kinds, kinds[1:])) / (len(s) - 1) >= 0.45
 
-def scrub(c, text):
-    """What leaves the machine or lands in the repo: redaction terms, plus anything that looks like a credential."""
-    text = redact(c, text or "")
+def mask_secrets(text):
+    """Anything that looks like a credential, replaced."""
     for k, v in os.environ.items():
         if SECRET_ENV.search(k) and v and len(v) >= 8: text = text.replace(v, "***")
     text = PRIVATE_KEY.sub("***private key removed***", text)
     text = TOKEN_FORMATS.sub("***", text)
-    text = re.sub(r"(://[^/\s:@]+:)[^/\s@]+@", r"\1***@", text)          # a password in a URL
+    # a password in a URL, up to the last "@" (it may hold "@" or "/"); a port number is not one
+    text = re.sub(r"""(://[^/\s:"']*:)(?![0-9]{1,5}(?:[/?#\s"']|$))[^\s"'<>`)]*@""", r"\1***@", text)
     text = re.sub(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{16,}", r"\1 ***", text)
     text = re.sub(r"(?i)\b([a-z0-9_]*(?:api[_-]?key|token|secret|password)[a-z0-9_]*)\s*[=:]\s*\S+", r"\1=***", text)
     return re.sub(r"[A-Za-z0-9+/=_-]{32,}", lambda m: "***" if looks_random(m.group()) else m.group(), text)
 
-def plain_links(md):
-    """Markdown for the repo with nothing a page would load or link: links, images, reference definitions, HTML tags and
-    entities are broken apart, and URLs defanged, so they read as text. Done on the characters, not by parsing Markdown,
-    so no unusual syntax slips past."""
+def scrub(c, text):
+    """What leaves the machine or lands in the repo: redaction terms, plus anything that looks like a credential."""
+    return mask_secrets(redact(c, text or ""))
+
+def _break_links(md):
     md = re.sub(r"&(?=#?[A-Za-z0-9]+;)", "& ", md)         # an entity can spell out a URL inside a link
     md = re.sub(r"<(?=[A-Za-z/!?])", "< ", md)             # HTML tags, comments, <autolinks>
     md = md.replace("://", "[:]//")
     md = re.sub(r"(?i)\b(www)\.", r"\1[.]", md)
     md = re.sub(r"(?i)\b(mailto|xmpp):", r"\1[:]", md)
     return md.replace("](", "] (").replace("]:", "] :")    # last: inline links and images, reference definitions
+
+FENCE = re.compile(r"(`{3,}|~{3,})(.*)$")
+FENCE_ELSEWHERE = re.compile(r"[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*(?:```|~~~)")   # indented, quoted or in a list item
+DIAGRAM_FENCES = ("mermaid", "geojson", "topojson", "stl", "math")                     # GitHub renders these, links and all
+
+def _opens_fence(line):
+    m = FENCE.match(line)
+    return m if m and not (m.group(1)[0] == "`" and "`" in m.group(2)) else None
+
+def _closes_fence(line, fence):
+    return re.match(r" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*$", line)
+
+def _fences_are_certain(lines):
+    """True when every fence sits at the start of its line: an indented, quoted or listed one depends on the blocks around it."""
+    fence = None
+    for line in lines:
+        if fence:
+            if _closes_fence(line, fence): fence = None
+        elif _opens_fence(line): fence = _opens_fence(line).group(1)
+        elif FENCE_ELSEWHERE.match(line) and not FENCE.match(line): return False
+    return True
+
+def _inline_code(line):
+    """(spans of `code` on this one line, whether a backtick run is left over)."""
+    runs = [(m.start(), m.end()) for m in re.finditer("`+", line)]
+    spans, left_over, i = [], False, 0
+    while i < len(runs):
+        a, b = runs[i]
+        j = next((k for k in range(i + 1, len(runs)) if runs[k][1] - runs[k][0] == b - a), None)
+        if j is None: left_over = True; i += 1; continue
+        spans.append((a, runs[j][1])); i = j + 1
+    return spans, left_over
+
+def plain_links(md):
+    """Markdown for the repo with nothing a page would load or link: links, images, reference definitions, HTML tags and
+    entities are broken apart, and URLs defanged, so they read as text. Done on the characters, so no unusual syntax slips
+    past. Code is left as written, but only where it is certainly code to GitHub too: a fenced block opening at the start of
+    a line, or `code` closed on its own line, with no escaped backtick or table pipe, and no unclosed backtick earlier in the
+    paragraph. When in doubt the text is broken apart."""
+    lines = md.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    certain = _fences_are_certain(lines)
+    out, fence, keep, open_tick = [], None, False, False
+    for line in lines:
+        if fence:
+            if _closes_fence(line, fence): fence = None
+            out.append(line if keep else _break_links(line)); continue
+        m = _opens_fence(line) if certain else None
+        if m:
+            info = (m.group(2).split() or [""])[0]
+            fence, open_tick = m.group(1), False
+            keep = bool(re.fullmatch(r"[A-Za-z0-9_+.#-]*", info)) and info.lower() not in DIAGRAM_FENCES
+            out.append(line if keep else _break_links(line)); continue
+        if not line.strip(" \t"): open_tick = False; out.append(line); continue
+        spans, left_over = _inline_code(line)
+        if open_tick or "\\`" in line or "|" in line: spans = []
+        open_tick = open_tick or left_over or "\\`" in line
+        done, at = "", 0
+        for a, b in spans: done += _break_links(line[at:a]) + line[a:b]; at = b
+        out.append(done + _break_links(line[at:]))
+    return "\n".join(out)
 
 def publishable(c, md):
     """A Markdown file written into the code repo: secrets masked, links and images as text."""
@@ -2241,27 +2326,35 @@ def render_audit(c, key):
     L += ["## totals", f"- subtasks {len(rows)}; notional agent spend ${total_cost:.2f} (API-equivalent; the owner ran on a subscription)", f"- false accepts: {sum(1 for _, _, st in rows if any(x.get('false_accept') for x in st.get('round_log', [])))}", f"- owner rejects: {sum(1 for _, _, st in rows for x in st.get('round_log', []) if x.get('outcome') == 'human_rejected')}"]
     return scrub(c, "\n".join(L))
 
-def review_files(c, rp, rel_files, again):
-    """Show the changed files as they will be published (hidden content made visible) and ask. Anything but y puts the repo
-    back as it was and stops: nothing is committed or pushed."""
-    for f in sorted(rel_files):
-        text = (rp / f).read_text(errors="replace")
-        print(f"\n----- {f} -----\n{reveal(text)}")
-        if hidden_parts(text): print(f"!! {f} holds hidden content, marked above as <U+...>, [HTML COMMENT: ...] or [HIDDEN MARKDOWN: ...]")
-    try: yes = input(f"\nmerge these {len(rel_files)} file(s) into {c['base_branch']}? [y/N] ").strip().lower() in ("y", "yes")
-    except EOFError: yes = False
-    if yes: return
-    for f in rel_files:
-        if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: (rp / f).unlink(missing_ok=True)
-    die(f"not merged: nothing was committed or pushed. {again}")
+def review_files(c, rp, rel_files, again, show=None):
+    """Show the changed files as they will be published (hidden content made visible), and show=(title, text) beside them, and
+    ask. Anything but yes, Ctrl-C included, puts the repo back as it was and stops: nothing is committed or pushed."""
+    yes = False
+    try:
+        for title, text in [(f, (rp / f).read_text(errors="replace")) for f in sorted(rel_files)] + ([show] if show else []):
+            print(f"\n----- {title} -----\n{reveal(text)}")
+            if hidden_parts(text): print(f"!! {title} holds hidden content, marked above as <U+...>, [HTML COMMENT: ...] or [HIDDEN MARKDOWN: ...]")
+        yes = input(f"\nmerge these {len(rel_files)} file(s) into {c['base_branch']}? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError: pass
+    finally:
+        if not yes:
+            for f in rel_files:
+                if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: (rp / f).unlink(missing_ok=True)
+    if not yes: die(f"not merged: nothing was committed or pushed. {again}")
 
-def publish_files(c, rpath, key, branch, rel_files, subject, body):
+def publish_files(c, rpath, key, branch, rel_files, subject, body, retry=None, show=None, on_yes=None):
     """After the owner's yes, commit the given files in the repo as the owner on a fresh branch from base, push, PR, squash-merge,
     pull base. Returns PR url, or None when the files are unchanged or the commit failed."""
     rp = Path(rpath)
     if not sh(["git", "status", "--porcelain", "--"] + rel_files, cwd=rp, check=False).stdout.strip(): return None
-    review_files(c, rp, rel_files, f"forge tutorial {key} writes a new one." if branch.endswith("-tutorial") else
-                 f"The issue is still open: forge ticket close {key} renders the files again and asks again.")
+    retry = retry or f"forge ticket close {key}"
+    if branch.endswith("-tutorial"): again = f"forge tutorial {key} writes a new one."
+    elif sh(["git", "cat-file", "-e", f"HEAD:docs/forge/{key}/audit.md"], cwd=rp, check=False).returncode == 0:
+        again = (f"The issue is still open. An audit is already committed on {c['base_branch']}, so {retry} closes the issue "
+                 f"with that one and does not ask about files.")
+    else: again = f"The issue is still open: {retry} renders the files again and asks again."
+    review_files(c, rp, rel_files, again, show)
+    if on_yes: on_yes()
     sh(["git", "fetch", "-q", "origin"], cwd=rp, check=False, env=git_env(c))
     sh(["git", "checkout", "-q", "-B", branch, f"origin/{c['base_branch']}"], cwd=rp)
     sh(["git", "add", "--"] + rel_files, cwd=rp)
@@ -2293,7 +2386,7 @@ def plan_for_repo(c, key):
     """plan.json as it lands in the repo: without the copied ticket text, scrubbed."""
     return scrub(c, json.dumps({k: v for k, v in read_plan(c, key).items() if not k.startswith("_ticket")}, indent=2))
 
-def write_audit(c, key, rpath):
+def write_audit(c, key, rpath, **review):
     """docs/forge/<key>/ in the code repo: audit.md, plan.json, evidence summaries, tutorial.md. Idempotent: skipped if already on base."""
     rel_dir = Path("docs") / "forge" / str(key); out = Path(rpath) / rel_dir
     if (out / "audit.md").exists() and not sh(["git", "status", "--porcelain", str(rel_dir)], cwd=rpath, check=False).stdout.strip():
@@ -2311,7 +2404,7 @@ def write_audit(c, key, rpath):
     if c.get("tutorial", True): write_tutorial(c, key, rpath, audit_md)
     files = [str(p.relative_to(rpath)) for p in out.rglob("*") if p.is_file()]
     pre = commit_prefix(c, key, rpath)
-    return publish_files(c, rpath, key, f"forge/{key}-audit", files, f"{pre} audit: what forge did on this ticket", f"Audit log rendered by forge at ticket close: refinement, plan, every subtask's rounds, verdicts, rejects, PRs and owner runs. docs/{rel_dir.relative_to('docs')}/audit.md is the human-readable part" + ("; tutorial.md explains the ticket in plain words." if (out / "tutorial.md").exists() else "."))
+    return publish_files(c, rpath, key, f"forge/{key}-audit", files, f"{pre} audit: what forge did on this ticket", f"Audit log rendered by forge at ticket close: refinement, plan, every subtask's rounds, verdicts, rejects, PRs and owner runs. docs/{rel_dir.relative_to('docs')}/audit.md is the human-readable part" + ("; tutorial.md explains the ticket in plain words." if (out / "tutorial.md").exists() else "."), **review)
 
 # ---------------------------------------------------------------- tutorial: the ticket explained in plain words, shipped with the audit
 
@@ -2766,7 +2859,7 @@ Before running anything it checks the script against the repo: every test class 
 --from N resumes at step N keeping the evidence of earlier steps, so a failed device leg is rerun without the unit suite. --base-url overrides the server address (default http://127.0.0.1:8080 over adb reverse). --dry-run prints the commands without running.""",
   "doctor": """forge doctor [check ...] [--base-url URL]
 Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
-  "audit": "At forge ticket close, forge renders docs/forge/<key>/audit.md (refinement, plan, every subtask's models, rounds, verdicts, rejects, false accepts, PRs, owner runs, notional cost), plan.json, owner-run summaries and tutorial.md (the ticket in plain words; see forge help tutorial) into the code repo, shows each file and asks merge? [y/N]; only on y it commits them as you on forge/<key>-audit, opens the PR, squash-merges it and lists it in the closing comment (otherwise nothing is published and the issue stays open). Secrets are masked and links and images become plain text. Set \"audit\": false in forge.json to turn it off; that also skips the tutorial.",
+  "audit": "At forge ticket close, forge renders docs/forge/<key>/audit.md (refinement, plan, every subtask's models, rounds, verdicts, rejects, false accepts, PRs, owner runs, notional cost), plan.json, owner-run summaries and tutorial.md (the ticket in plain words; see forge help tutorial) into the code repo, shows each file and the closing comment and asks merge? [y/N]; only on y it commits them as you on forge/<key>-audit, opens the PR, squash-merges it and lists it in the closing comment (otherwise nothing is published and the issue stays open). Secrets are masked and links and images become plain text. Set \"audit\": false in forge.json to turn it off; that also skips the tutorial.",
   "tutorial": """forge tutorial <key>
 Regenerates docs/forge/<key>/tutorial.md, shows it, asks merge? [y/N], and on y publishes it as you on forge/<key>-tutorial (PR, squash-merge), for tickets closed before tutorials existed or a tutorial you want redone. The repo must be on the base branch.
 The tutorial explains the ticket so a 5-year-old could follow it: the problem, what changed, how the design fits together, how the tests prove it, then a short "For grown-ups" list of the real files and ideas. One model call (forge.json models.tutorial, default sonnet, on forge's own login) reads the audit, plan.json and each merged PR's diff; prompts/tutorial.md is the prompt.

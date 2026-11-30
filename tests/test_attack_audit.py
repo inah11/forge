@@ -46,7 +46,9 @@ class PublishCase(unittest.TestCase):
         self.tutorial = "# How it works\nLike a librarian."
         self.tasks = [("7--api", {"jira": "7", "goal": self.goal}, {"state": "approved", "pr_url": PR, "merged": True})]
         self.gh = []
+        self.merge_fails = False
         self.real_sh = f.sh
+        self.real_all_tasks = f.all_tasks
         self.model = mock.Mock(side_effect=lambda *a, **k: subprocess.CompletedProcess(["claude"], 0, stdout=json.dumps({"result": self.tutorial}), stderr=""))
         real_run = subprocess.run
         for p in (mock.patch.object(f, "all_tasks", lambda: self.tasks),
@@ -67,7 +69,7 @@ class PublishCase(unittest.TestCase):
         if "gh " in line and (isinstance(cmd, str) or cmd[0] == "gh"):
             self.gh.append(line)
             out = "https://github.com/you/app/pull/99\n" if "pr create" in line else ""
-            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            return subprocess.CompletedProcess(cmd, 1 if self.merge_fails and "pr merge" in line else 0, stdout=out, stderr="")
         if "--delete" in line:   # keep the pushed branch, so the test can read what was published
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return self.real_sh(cmd, cwd=cwd, check=check, capture=capture, env=env)
@@ -133,17 +135,92 @@ class ReviewGateTest(PublishCase):
         self.assertTrue(stopped)
         self.assertIn("forge ticket close COS-123", out)
 
-    def test_declined_superseded_close_keeps_the_reason_for_the_next_close(self):
-        self.tasks.append(("7--device", {"jira": "7", "owner": True, "goal": "check on a phone"}, {"state": "owner"}))
-        self.forge.TASKS.mkdir(parents=True, exist_ok=True)
-        out, stopped = self.run_forge(lambda: self.forge.ticket_close(self.c, "7", "12", "product changed"), ["n"])
+    def with_open_owner_step(self):
+        """Real task files, so a withdrawal written to disk is what the next command reads."""
+        for tid, spec, st in self.tasks + [("7--device", {"jira": "7", "owner": True, "goal": "check on a phone"}, {"state": "owner"})]:
+            self.forge.save(tid, "spec.json", spec); self.forge.save(tid, "state.json", dict(st, id=tid))
+        p = mock.patch.object(self.forge, "all_tasks", self.real_all_tasks); p.start(); self.addCleanup(p.stop)
+
+    def device_state(self): return self.forge.load("7--device", "state.json")
+
+    def supersede(self, new, reason, answer):
+        return self.run_forge(lambda: self.forge.ticket_close(self.c, "7", new, reason), [answer])
+
+    def closing_comments(self): return [l for l in self.gh if "issue close" in l]
+
+    def test_declined_superseded_close_withdraws_nothing_and_can_be_corrected(self):
+        self.with_open_owner_step()
+        before = self.device_state()
+        out, stopped = self.supersede("12", "wrong reason", "n")
         self.assertTrue(stopped, out)
-        out, stopped = self.run_forge(lambda: self.forge.ticket_close(self.c, "7"), ["y"])
+        self.assertEqual(self.device_state(), before)
+        self.assertIn("--superseded-by 12", out)   # the hint repeats the flags the next close needs
+        out, stopped = self.supersede("13", "right reason", "y")
         self.assertFalse(stopped, out)
-        closing = [l for l in self.gh if "issue close" in l]
-        self.assertEqual(len(closing), 1)
-        self.assertIn("product changed", closing[0])
-        self.assertIn("#12", closing[0])
+        for text in (self.published(), self.closing_comments()[0]):
+            self.assertIn("right reason", text); self.assertIn("#13", text)
+            self.assertNotIn("wrong reason", text); self.assertNotIn("#12", text)
+
+    def test_close_that_fails_before_the_review_withdraws_nothing(self):
+        self.with_open_owner_step()
+        before = self.device_state()
+        with mock.patch.object(self.forge, "run_gate", lambda cmd, cwd: ("red", "boom")):
+            out, stopped = self.supersede("12", "product changed", "y")
+        self.assertTrue(stopped)
+        self.assertEqual(self.device_state(), before)
+
+    def test_approved_withdrawal_keeps_its_reason_if_the_merge_fails(self):
+        self.with_open_owner_step()
+        self.merge_fails = True
+        with mock.patch.object(self.forge.time, "sleep", lambda s: None):
+            out, stopped = self.supersede("12", "product changed", "y")
+        self.assertTrue(stopped)
+        self.assertEqual(self.device_state()["state"], "withdrawn")
+        self.git("fetch", "-q"); self.git("merge", "-q", "--ff-only", "origin/forge/7-audit"); self.git("push", "-q")   # merged on GitHub
+        self.merge_fails = False
+        out, stopped = self.close()
+        self.assertFalse(stopped, out)
+        self.assertIn("product changed", self.closing_comments()[0])
+
+    def test_closing_comment_is_shown_in_the_review_and_scrubbed(self):
+        self.with_open_owner_step()
+        token = "ghp_" + "z9Y8" * 9
+        out, stopped = self.supersede("12", f"rotated {token}", "n")
+        self.assertIn("closing comment", out.lower())   # shown before the question
+        self.assertIn("rotated ***", out)
+        out, stopped = self.supersede("12", f"rotated {token}", "y")
+        self.assertFalse(stopped, out)
+        self.assertNotIn(token, out)
+        self.assertEqual(len(self.closing_comments()), 1)
+        self.assertNotIn(token, self.closing_comments()[0])
+        self.assertIn("rotated ***", self.closing_comments()[0])
+
+    def test_closing_comment_redacts_once_on_jira(self):
+        self.with_open_owner_step()
+        self.c["redact"] = {"Acme": "Acme-client"}
+        self.c["tracker"] = {"kind": "jira"}
+        sent = []
+        with mock.patch.object(self.forge, "jira_comment", lambda c, k, text: sent.append(self.forge.jira_cmd(c, "comment", key=k, text=text))), \
+                mock.patch.object(self.forge, "jira_transition", mock.Mock()):
+            out, stopped = self.supersede("12", "Acme dropped it", "y")
+        self.assertFalse(stopped, out)
+        self.assertIn("Acme-client dropped it", sent[0])
+        self.assertNotIn("Acme-client-client", sent[0])
+
+    def test_ctrl_c_at_the_prompt_restores_the_repo(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.close(KeyboardInterrupt())
+        self.assert_nothing_left_the_machine()
+
+    def test_decline_with_a_committed_audit_does_not_promise_to_ask_again(self):
+        d = self.repo / "docs/forge/7"; d.mkdir(parents=True)
+        (d / "audit.md").write_text("AUDIT\n")
+        self.git("add", "docs"); self.git("commit", "-q", "-m", "docs"); self.git("push", "-q")
+        (d / "audit.md").write_text("AUDIT, edited\n")
+        out, stopped = self.close("n")
+        self.assertTrue(stopped)
+        self.assertNotIn("asks again", out)
+        self.assertIn("already committed", out)
 
     def test_declined_close_after_a_tutorial_failure_leaves_the_repo_clean(self):
         d = self.repo / "docs/forge/7"; d.mkdir(parents=True)
@@ -267,6 +344,30 @@ class ScrubTest(unittest.TestCase):
                 for part in (KEY_BODY, "Proc-Type", "DEK-Info", "0A1B2C3D4E5F", "shortLast"):
                     self.assertNotIn(part, out)
                 self.assertIn("then the next line", out)
+
+    def test_cut_off_key_with_odd_line_ends_is_masked(self):
+        # key lines the random-string rule does not catch (long runs of A), as at the start of every OpenSSH key
+        first = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz"
+        second = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBBBAAAAAAAAaaaa"
+        cases = {"trailing spaces": f"{BEGIN}  \n{first} \n{second}\t\n", "br breaks": f"{BEGIN}<br>{first}<br/>{second}<br />",
+                 "windows ends": f"{BEGIN}\r\n{first}\r\n{second}\r\n", "trailing comma": f"{BEGIN}\n{first},\n{second}`\n",
+                 "flattened to one line": f"{BEGIN} {first} {second}"}
+        for name, text in cases.items():
+            for form, t in (("plain", text + "\nthen the next line"), ("json", json.dumps(text) + " then the next line")):
+                with self.subTest(name=name, form=form):
+                    out = self.scrub(t)
+                    self.assertNotIn(first, out); self.assertNotIn(second, out)
+                    self.assertIn("then the next line", out)
+
+    def test_url_password_with_at_or_slash_is_masked_whole(self):
+        for url in ("postgres://admin:" + "p@ss/w0rd" + "@db.test/app", "ftp://me@x.test:" + "se@cr/et9" + "@h.test", "redis://:" + "hunter@2/x" + "@cache.test:6379"):
+            with self.subTest(url):
+                out = self.scrub(url)
+                for part in ("ss/w0rd", "cr/et9", "2/x@"):
+                    self.assertNotIn(part, out)
+                self.assertIn(url.rsplit("@", 1)[1], out)   # the host stays
+        for plain in ("https://h.test:8080/a@b", "https://h.test/users/a@b.test", PR):
+            self.assertEqual(self.scrub(plain), plain)
 
     def test_text_after_a_key_is_kept(self):
         self.assertIn("then the next line", self.scrub(PLANTED_KEY + "\nthen the next line"))

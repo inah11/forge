@@ -60,7 +60,7 @@ When every subtask of the ticket is approved:
 forge ticket close 3
 forge next 4
 ```
-`ticket close` checks every PR merged, runs the repo's tests on main, writes `docs/forge/<key>/audit.md` and `tutorial.md` (the ticket in plain words), shows them to you and asks `merge? [y/N]`. On `y` it publishes them as their own PR and closes the issue; anything else publishes nothing and leaves the issue open. Read them for secrets before you say yes. Nothing else closes issues. If the tutorial step fails the audit still ships; see `logs/tutorial-<key>-*.log`.
+`ticket close` checks every PR merged, runs the repo's tests on main, writes `docs/forge/<key>/audit.md` and `tutorial.md` (the ticket in plain words), shows them and the closing comment, and asks `merge? [y/N]`. On `y` it publishes them as their own PR and closes the issue; anything else publishes nothing, withdraws nothing and leaves the issue open. Read them for secrets before you say yes. Nothing else closes issues. If the tutorial step fails the audit still ships; see `logs/tutorial-<key>-*.log`.
 
 A tutorial for a ticket closed earlier, or one you want redone (shown and confirmed the same way):
 ```
