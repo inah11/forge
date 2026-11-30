@@ -590,7 +590,7 @@ def cmd_refine(args):
         if sub == "accept":
             r["_accepted"] = True; r["_accepted_at"] = now(); save_refine(c, key, r); print(f"{key} accepted as READY"); return
         if sub == "post":
-            qs = [q for q in r.get("questions", []) if q["to"] != "tech-lead" and not q.get("_posted")]
+            qs = [q for q in r.get("questions", []) if q["to"] != "tech-lead" and not q.get("_posted")]; refused = False
             if not qs: print("no reporter/platform questions left to post")
             else:
                 line = lambda q: f"{q['n']}. ({q['to']}) {q['question']}".replace("\r\n", "\n")
@@ -605,8 +605,10 @@ def cmd_refine(args):
                     elif jira_comment(c, key, body):
                         for q in qs: q["_posted"] = now()
                         save_refine(c, key, r)
-                    else: print(f"not marked posted; fix the tracker and run `forge refine post {key}` again")
-            post_edits(c, key, r); return
+                    else: refused = True
+            post_edits(c, key, r)
+            if refused: die(f"the tracker refused the questions comment (error above); not marked posted. Fix the tracker, then forge refine post {key}")
+            return
     key = sub
     tp = ticket_path(key)
     ticket = tp.read_text() if tp.exists() else cmd_ticket([key])
@@ -694,8 +696,8 @@ def answer_walkthrough(questions, proposals, auto=False):
 
 def post_answers(c, key, answers, heading):
     """Post answers as one comment, printed first exactly as posted (jira_comment redacts it once). An answer holding hidden
-    content is held back whoever wrote it. Returns the answers to record: those posted, none if the tracker refused the comment,
-    and all of them on a tracker with no comment command, where they are only kept and used locally."""
+    content is held back whoever wrote it. Returns the answers posted. Stops if the tracker refused the comment. On a tracker
+    with no comment command nothing is posted or recorded: the refiner and planner read answers only from the ticket."""
     line = lambda n, a: f"{n}. {a}".replace("\r\n", "\n")
     held = [(n, a) for n, a in answers if hidden_parts(redact(c, line(n, a)))]
     for n, a in held: print(f"!! answer {reveal(str(n))} holds hidden content; not posted:\n{reveal(redact(c, line(n, a)))}")
@@ -704,8 +706,11 @@ def post_answers(c, key, answers, heading):
     body = heading + "\n" + "\n".join(line(n, a) for n, a in answers)
     print(reveal(redact(c, body)))
     sent = jira_comment(c, key, body)
-    if sent is False: print(f"{len(answers)} answer(s) not posted on {key}, so not recorded; fix the tracker and answer again"); return []
-    print(f"posted {len(answers)} answer(s) on {key}" if sent else f"this tracker has no comment command; nothing posted. {len(answers)} answer(s) recorded locally; paste the comment above on the ticket yourself")
+    if sent is False: die(f"the tracker refused the answers comment (error above); nothing recorded. The answers are printed above; fix the tracker and answer again")
+    if sent is None:
+        print(f"this tracker has no comment command, and the refiner and planner read answers only from the ticket: nothing posted or "
+              f"recorded. Add the comment above to {ticket_path(key).relative_to(ROOT)} yourself, then run forge again"); return []
+    print(f"posted {len(answers)} answer(s) on {key}")
     return answers
 
 def print_left(key, left, props, kind):

@@ -1,4 +1,5 @@
-"""A comment the tracker did not accept must not be recorded as posted, answered or passed to the planner."""
+"""A comment the tracker did not accept must not be recorded as posted, answered or passed to the planner, and the
+command must stop saying the tracker refused it (not that a question needs you)."""
 import contextlib
 import io
 import subprocess
@@ -34,8 +35,11 @@ class CommentCase(TrackerPostCase):
 
     def run_forge(self, fn, answers=()):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), mock.patch("builtins.input", side_effect=list(answers)):
-            result = fn()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), mock.patch("builtins.input", side_effect=list(answers)):
+                result = fn()
+        finally:
+            self.printed = out.getvalue()   # kept when fn exits, for assert_stops
         return out.getvalue(), result
 
     def plan_answer(self):
@@ -59,9 +63,21 @@ class CommentCase(TrackerPostCase):
 
 
 class FailedCommentTest(CommentCase):
+    def assert_stops(self, fn, answers=()):
+        """fn exits non-zero naming the tracker; returns what it printed."""
+        out = io.StringIO()
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                mock.patch("builtins.input", side_effect=list(answers)):
+            fn()
+        self.assertNotEqual(stop.exception.code, 0)
+        printed = getattr(self, "printed", "") + out.getvalue()
+        self.assertIn("tracker refused", printed)
+        self.assertNotIn("needs you", printed)
+        return printed
+
     def test_failed_post_leaves_questions_unposted_and_can_be_retried(self):
         self.save()
-        out, _ = self.run_forge(lambda: self.forge.cmd_refine(["post", "7"]), ["y"])
+        out = self.assert_stops(lambda: self.forge.cmd_refine(["post", "7"]), ["y"])
         self.assertIn("FAILED", out)
         self.assertFalse(self.question().get("_posted"))
         self.comment_fails = False
@@ -70,28 +86,24 @@ class FailedCommentTest(CommentCase):
         self.assertEqual(len(self.comments_sent()), 2)
 
     def test_failed_post_leaves_refine_question_open(self):
-        out, done = self.refine_answer()
-        self.assertFalse(done)
+        out = self.assert_stops(self.refine_answer)
         self.assertNotIn("posted 1 answer", out)
-        self.assertIn("left for you (1)", out)
+        self.assertIn("1. Safari", out)   # the answers are still on screen, to post again
         self.assertFalse(self.question().get("_answered"))
 
     def test_failed_post_keeps_the_answer_from_the_planner(self):
-        out, done = self.plan_answer()
-        self.assertFalse(done)
-        self.assertIn("left for you (1)", out)
+        self.assert_stops(self.plan_answer)
         self.planner.assert_not_called()
 
     def test_failed_direct_answer_exits_non_zero_and_records_nothing(self):
         self.save()
-        with self.assertRaises(SystemExit) as stop:
-            self.run_forge(lambda: self.forge.cmd_refine(["answer", "7", "1", "Safari"]))
-        self.assertNotEqual(stop.exception.code, 0)
+        self.assert_stops(lambda: self.forge.cmd_refine(["answer", "7", "1", "Safari"]))
         self.assertFalse(self.question().get("_answered"))
 
 
 class NoCommentCommandTest(CommentCase):
-    """tracker kind "none": nothing can be posted. Questions stay unposted; answers still count, being used locally."""
+    """tracker kind "none": nothing can be posted, and the refiner and planner read answers only from the ticket, so nothing
+    is recorded; forge prints the comment and says to add it to tickets/KEY.md, the file the agents read."""
 
     def setUp(self):
         super().setUp()
@@ -104,9 +116,14 @@ class NoCommentCommandTest(CommentCase):
         self.assertIn("no comment command", out)
         self.assertFalse(self.question().get("_posted"))
 
-    def test_answers_still_reach_the_planner_and_say_nothing_was_posted(self):
+    def test_answers_are_not_recorded_and_say_where_to_put_them(self):
         out, done = self.plan_answer()
-        self.assertTrue(done)
-        self.planner.assert_called_once()
+        self.assertFalse(done)
+        self.planner.assert_not_called()
         self.assertIn("no comment command", out)
-        self.assertNotIn("posted 1 answer", out)
+        self.assertIn("tickets/7.md", out)
+        self.assertNotIn("recorded locally", out)
+        out, done = self.refine_answer()
+        self.assertFalse(done)
+        self.assertFalse(self.question().get("_answered"))
+        self.assertIn("tickets/7.md", out)
