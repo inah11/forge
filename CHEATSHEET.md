@@ -22,6 +22,11 @@ forge next 3
 Refines, has the tech lead draft answers (Enter accepts, type to override, `h` leaves it for you, `q` stops), re-refines, plans, walks you through planner questions. Stops at the plan.
 
 ```
+forge refine post 3
+```
+Posts the reporter questions as one comment (asks first), then shows each ticket edit the refiner proposed as a diff, with hidden characters and HTML comments made visible. `y` applies it; anything else skips it. The refiner itself can only read the tracker.
+
+```
 forge plan approve 3
 forge status
 forge loop

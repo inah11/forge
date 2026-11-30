@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PreToolUse hook: agents may edit and test inside their own worktree, never commit/push/merge, never touch .git,
 never write outside FORGE_WRITE_ROOT, never run commands against a repo's main checkout (FORGE_PROTECT).
+FORGE_BASH_ONLY (a regex): every Bash command must match it completely; set for the refiner, whose only command is the tracker read.
 Exit 2 = block (message on stderr is shown to the agent)."""
 import json, os, re, sys
 
@@ -29,6 +30,9 @@ def main():
     protect = [os.path.realpath(p) for p in os.environ.get("FORGE_PROTECT", "").split(os.pathsep) if p]
     if tool == "Bash":
         cmd = inp.get("command", "")
+        only = os.environ.get("FORGE_BASH_ONLY")
+        if only is not None and not re.fullmatch(only, cmd.strip()):
+            block("this agent may run only the tracker read command, exactly as given (one command, no chains, pipes or substitutions). To change the ticket, put the change in proposed_edits.")
         if BLOCKED.search(cmd): block("git write operations, PR creation and outbound POSTs are not permitted. Edit files and run tests only; the human commits.")
         for pr in protect:
             if pr in cmd and not (root and under(root, pr)):
