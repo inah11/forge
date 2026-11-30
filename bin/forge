@@ -34,7 +34,8 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import difflib, json, os, random, re, shlex, shutil, subprocess, sys, time, urllib.request
+import difflib, json, os, random, re, shlex, shutil, subprocess, sys, time, unicodedata, urllib.request
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -465,9 +466,9 @@ def render_refine_md(key, r):
     L = [f"# {key} — refinement", "", f"verdict: {r['verdict']}   accepted: {r.get('_accepted', False)}", "", r.get("summary", ""), ""]
     if r.get("questions"):
         L += ["## Questions"] + [f"{q['n']}. [{q['to']}] {q['question']}  — _{q.get('why','')}_" for q in r["questions"]] + [""]
-    if r.get("proposed_edits"):
+    if proposed_edits(r):
         L += ["## Proposed ticket edits (forge refine post applies each only after you press y)"]
-        L += [f"{e.get('n')}. {e.get('what')}{' (applied ' + e['_applied'] + ')' if e.get('_applied') else ''}: {e.get('why', '')}" for e in r["proposed_edits"]] + [""]
+        L += [f"{e.get('n')}. {e.get('what')}{' (applied ' + e['_applied'] + ')' if e.get('_applied') else ''}: {e.get('why', '')}" for e in proposed_edits(r)] + [""]
     if r.get("unresolved_references"): L += ["## References that do not resolve"] + [f"- {x}" for x in r["unresolved_references"]] + [""]
     if r.get("suggested_split"): L += ["## Suggested split"] + [f"- {x}" for x in r["suggested_split"]] + [""]
     return "\n".join(L)
@@ -482,53 +483,85 @@ def save_refine(c, key, r):
 
 def tracker_read(c):
     """The one tracker command the refiner may run, as (allow-rule prefix, form to show it, full-match regex for the guard), or None.
-    Built from the view template with a valid key; GitHub also accepts it without --comments (non-TTY gh prints the body only then) and with -R <tracker repo>."""
+    Built from the view template with a valid key; GitHub also accepts it without --comments (non-TTY gh prints the body only then)
+    and requires -R <tracker repo>, since without it gh reads the issue of whatever repo it runs in."""
     t = tracker(c); tpl = t.get("view", "")
     if "{key}" not in tpl: return None
     before, after = tpl.split("{key}", 1)
     key = "(?:" + t["key_pattern"] + ")"
     if t.get("kind") == "github":
         repo = f" -R {t['repo']}" if t.get("repo") else ""
-        pat = re.escape(before) + key + (f"(?:{re.escape(after)})?" if after else "") + (f"(?:{re.escape(repo)})?" if repo else "")
+        pat = re.escape(before) + key + (f"(?:{re.escape(after)})?" if after else "") + re.escape(repo)
         return before.strip(), f"{before}<key>{after}{repo}", pat
     return before.strip(), f"{before}<key>{after}", re.escape(before) + key + re.escape(after)
 
 EDIT_FIELDS = {"title": "title", "description": "body"}
-HIDDEN_CHARS = re.compile("[­᠎​-‏‪-‮⁠-⁤⁦-⁩﻿]")
-HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)   # an unclosed one too: GitHub hides everything after <!--
+INVISIBLE = {0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0}   # combining grapheme joiner and letters that render as blank
+
+def hidden_char(ch):
+    """True for a character a rendered ticket or a terminal does not show as itself: format (zero-width, bidi, tag), private-use,
+    unassigned and control characters (tab and newline aside), line/paragraph separators, variation selectors, blank-looking letters."""
+    o = ord(ch)
+    if ch in "\t\n": return False
+    return (unicodedata.category(ch) in ("Cf", "Co", "Cn", "Cc", "Zl", "Zp") or 0xFE00 <= o <= 0xFE0F
+            or 0xE0100 <= o <= 0xE01EF or o in INVISIBLE)
+
+def reveal_chars(text): return "".join(f"<U+{ord(ch):04X}>" if hidden_char(ch) else ch for ch in text)
 
 def reveal(text):
-    """What a rendered view hides, made visible: zero-width and bidi characters as <U+XXXX>, HTML comments marked."""
-    text = HIDDEN_CHARS.sub(lambda m: f"<U+{ord(m.group()):04X}>", text)
-    return HTML_COMMENT.sub(lambda m: f"[HTML COMMENT: {m.group()[4:-3].strip()}]", text)
+    """What a rendered ticket hides, made visible: every hidden character as <U+XXXX>, every HTML comment (closed or not) as
+    [HTML COMMENT: ...] on one line, so a diff line by line still shows it whole."""
+    out, last = [], 0
+    for m in HTML_COMMENT.finditer(text):
+        inner = m.group()[4:]; inner = inner[:-3] if inner.endswith("-->") else inner
+        out += [reveal_chars(text[last:m.start()]),
+                "[HTML COMMENT: " + " ⏎ ".join(l.strip() for l in reveal_chars(inner).split("\n") if l.strip()) + "]"]
+        last = m.end()
+    return "".join(out) + reveal_chars(text[last:])
 
-def strip_hidden(text): return HTML_COMMENT.sub("", HIDDEN_CHARS.sub("", text))
+def hidden_parts(text):
+    """The HTML comments and hidden characters in text, counted, to tell what hidden content a proposal adds."""
+    return Counter(HTML_COMMENT.findall(text)) + Counter(ch for ch in HTML_COMMENT.sub("", text) if hidden_char(ch))
 
 def ticket_field(c, key, what):
-    """Current title or description, for the diff. GitHub only; other trackers show the proposed text alone."""
+    """Current title or description as (text, None), or (None, why) when it cannot be read. Called only for GitHub,
+    the one tracker with an edit command."""
     t = tracker(c)
-    if t.get("kind") != "github" or not t.get("repo"): return ""
     r = sh(gh_prefix(c) + f"gh issue view {shlex.quote(key)} --json title,body -R {shlex.quote(t['repo'])}", check=False)
-    try: return json.loads(r.stdout).get(EDIT_FIELDS[what]) or ""
-    except Exception: return ""
+    if r.returncode != 0: return None, (r.stderr.strip().splitlines() or ["gh failed"])[-1][:200]
+    try: v = json.loads(r.stdout).get(EDIT_FIELDS[what])
+    except Exception: return None, "gh output was not the expected JSON"
+    return (v.replace("\r\n", "\n"), None) if isinstance(v, str) else (None, f"no {what} in gh output")
+
+def proposed_edits(r):
+    """The refiner's proposed edits that are well formed; anything else in its output is ignored."""
+    e = r.get("proposed_edits")
+    return [x for x in e if isinstance(x, dict)] if isinstance(e, list) else []
 
 def post_edits(c, key, r):
-    """The refiner's proposed ticket edits, one at a time: diff against the current text with hidden content visible, applied only on y."""
-    edits = [e for e in r.get("proposed_edits", []) if e.get("what") in EDIT_FIELDS and not e.get("_applied")]
+    """The refiner's proposed ticket edits, one at a time. The diff is of exactly the text that would be written (redacted, with
+    every hidden character and HTML comment made visible). An edit that adds hidden content is never offered; y applies."""
+    edits = [e for e in proposed_edits(r) if e.get("what") in EDIT_FIELDS and not e.get("_applied") and not e.get("_shown")]
     if not edits: return
     for e in edits:
-        new = e.get("new_text", "")
-        print(f"\nproposed edit {e.get('n')} to the {e['what']}: {e.get('why', '')}")
-        diff = list(difflib.unified_diff(ticket_field(c, key, e["what"]).splitlines(), new.splitlines(), "now", "proposed", lineterm=""))
-        print("\n".join(reveal(l) for l in diff) if diff else reveal(new))
-        clean = strip_hidden(new)
-        if clean != new: print("!! the proposed text holds hidden content (shown above); it is removed before applying")
-        cmd = jira_cmd(c, "edit", key=key, field=EDIT_FIELDS[e["what"]], text=clean)
-        if not cmd: print("this tracker has no edit command; paste the change yourself:\n" + clean); continue
-        if input(f"apply edit {e.get('n')}? [y/N] ").strip().lower() != "y": print("not applied"); continue
-        res = sh(cmd, check=False)
-        if res.returncode == 0: e["_applied"] = now(); print(f"applied edit {e.get('n')}")
-        else: print(f"edit {e.get('n')} FAILED: {res.stderr.strip()[:200]}")
+        n, what, new = reveal(str(e.get("n"))), e["what"], e.get("new_text")
+        print(f"\nproposed edit {n} to the {what}: {reveal(str(e.get('why', '')))}")
+        if not isinstance(new, str) or not new.strip(): print("  no new text given; skipped"); continue
+        final = redact(c, new.replace("\r\n", "\n"))   # exactly what jira_cmd sends
+        if not tracker(c).get("edit"):
+            print("this tracker has no edit command; paste the change yourself:\n" + reveal(final)); e["_shown"] = now(); continue
+        current, why = ticket_field(c, key, what)
+        if current is None: print(f"  could not read the current {what} ({why}), so there is nothing to diff against; not offered"); continue
+        if final == current: print("  same as the current text; nothing to apply"); continue
+        print("\n".join(difflib.unified_diff(reveal(current).splitlines(), reveal(final).splitlines(), "now", "proposed", lineterm="")))
+        if hidden_parts(final) - hidden_parts(current):
+            print("!! the proposed text adds hidden content (marked above as <U+...> or [HTML COMMENT: ...]); not offered. "
+                  "If you want the change, make it in the tracker yourself."); continue
+        if input(f"apply edit {n}? [y/N] ").strip().lower() != "y": print("not applied"); continue
+        res = sh(jira_cmd(c, "edit", key=key, field=EDIT_FIELDS[what], text=final), check=False)
+        if res.returncode == 0: e["_applied"] = now(); print(f"applied edit {n}")
+        else: print(f"edit {n} FAILED: {reveal(res.stderr.strip()[:200])}")
     save_refine(c, key, r)
 
 def cmd_refine(args):
@@ -2522,7 +2555,7 @@ Nothing runs until approve.""",
 refine KEY     refiner re-reads the ticket and says READY or NOT_READY with questions (reporter = you; tech-lead = sourced by the tech lead)
 answer KEY     tech lead drafts answers; you confirm (Enter accept, type your own, h keep for later, q stop); posted on the issue
 answer KEY N "text"   answer question N yourself; posted and marked, no agents run. Use it for the ones you kept with h.
-post KEY       posts the reporter/platform questions as one comment (asks first), then walks the refiner's proposed ticket edits: a diff against the current title or description, hidden characters and HTML comments shown, applied only on y
+post KEY       posts the reporter/platform questions as one comment (asks first), then walks the refiner's proposed ticket edits: a diff of exactly what would be written against the current title or description, hidden characters and HTML comments shown; an edit that adds hidden content is never offered; the rest are applied only on y
 accept KEY     mark READY so plan can run (forge next does this itself)
 Comments headed "Answers to refinement questions" count as part of the description on the next run.
 The refiner may run only the tracker read command (gh issue view <key> [--comments] -R <repo>, or the twg view equivalent); the guard refuses anything else, so it can never write to the tracker itself.""",
