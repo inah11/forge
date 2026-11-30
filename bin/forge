@@ -479,18 +479,20 @@ def render_refine_md(key, r):
 ADDRESSEES = ("reporter", "tech-lead", "platform")   # later checks compare with these exact strings
 
 def question_number(n):
-    """A question's number as an int, or None: a non-negative int (not a bool) or a string of digits."""
+    """A question's number as an int, or None: a non-negative int (not a bool) or a short string of 0-9 digits."""
     if isinstance(n, bool): return None
     if isinstance(n, int): return n if n >= 0 else None
-    return int(n.strip()) if isinstance(n, str) and n.strip().isdigit() else None
+    return int(n.strip()) if isinstance(n, str) and re.fullmatch(r"[0-9]{1,9}", n.strip()) else None   # not isdigit: "²" passes it
 
 def clean_questions(r, fresh=False):
     """Keep only well-formed questions: an object with a number, an addressee forge knows, and text. A repeated number keeps
     its first question; a questions value that is not a list is ignored whole. The rest are counted for ignored_note.
     fresh (straight from the model): forge's own _ fields are dropped first, so ticket text cannot steer the refiner into
-    marking a question posted or answered, or the refinement accepted."""
+    marking a question posted or answered, an edit applied, or the refinement accepted."""
     if fresh:
         for k in [k for k in r if k.startswith("_")]: del r[k]
+        if isinstance(r.get("proposed_edits"), list):
+            r["proposed_edits"] = [{k: v for k, v in e.items() if not k.startswith("_")} if isinstance(e, dict) else e for e in r["proposed_edits"]]
     raw = r.get("questions")
     if raw is not None and not isinstance(raw, list): r["_questions_not_a_list"] = True; raw = []
     kept, seen = [], set()
@@ -663,14 +665,16 @@ def cmd_refine(args):
     (LOGS / f"refine-{key}.log").write_text(res.stdout + "\n--- stderr ---\n" + res.stderr)
     if res.returncode != 0: die(f"refiner failed, see logs/refine-{key}.log")
     ledger_record("refiner", model, key, res.stdout)
-    r = extract_json(json.loads(res.stdout).get("result", ""))
-    if not isinstance(r, dict): die(f"the refiner's reply is not a JSON object; see logs/refine-{key}.log")
+    try: r = extract_json(json.loads(res.stdout).get("result", ""))
+    except ValueError: r = None
+    if not isinstance(r, dict): die(f"the refiner's reply holds no JSON object; see logs/refine-{key}.log")
     clean_questions(r, fresh=True)
     prev = load_refine(c, key) or {}
     r["_accepted"] = False; r["_runs"] = prev.get("_runs", 0) + 1; r["_updated"] = now()
     save_refine(c, key, r)
     print(render_refine_md(key, r))
-    nxt = f"forge refine answer {key}   (tech lead drafts, you confirm)" if r.get("questions") else f"forge refine accept {key}"
+    nxt = (f"forge refine answer {key}   (tech lead drafts, you confirm)" if r.get("questions") else
+           f"forge refine {key}   (questions were ignored: read the log, or refine again)" if ignored_note(key, r) else f"forge refine accept {key}")
     print(f"→ {nxt}   |   forge refine accept {key}   |   forge next {key} does the whole chain")
 
 # ---------------------------------------------------------------- tech lead: answers to refiner / planner questions
