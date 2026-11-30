@@ -490,27 +490,30 @@ def number_arg(a):
     return n if n is not None else die(f"the question number must be digits 0-9, not {a!r}")
 
 def clean_questions(r, fresh=False):
-    """Keep only well-formed questions: an object with a number, an addressee forge knows, and text. The rest move to
-    r["_ignored"], kept in refine.json with any record forge made on them (an older forge may have stored them, posted or
-    answered); a questions value that is not a list moves there whole. A repeated number is a numbering slip, not bad content:
-    the question gets the next free number. fresh (straight from the model): forge's own _ fields are dropped first, so
-    ticket text cannot steer the refiner into marking a question posted or answered, an edit applied, or the refinement accepted."""
+    """Questions forge can use. Entries that are not usable at all (not an object; no number; no addressee or text) move to
+    r["_ignored"], kept in refine.json, never deleted; a questions value that is not a list (and not empty) moves there whole.
+    fresh (straight from the model) gets the full check as well: forge's own _ fields are dropped first, so ticket text cannot
+    steer the refiner into marking a question posted or answered, an edit applied, or the refinement accepted; the addressee
+    must be one forge knows; the number is stored as an int; a repeated number (a numbering slip, not bad content) gets the
+    next free one. Stored data is otherwise left as it is: it may already be posted, answered and fed to the planner."""
     if fresh:
         for k in [k for k in r if k.startswith("_")]: del r[k]
         if isinstance(r.get("proposed_edits"), list):
             r["proposed_edits"] = [{k: v for k, v in e.items() if not k.startswith("_")} if isinstance(e, dict) else e for e in r["proposed_edits"]]
-    raw = r.get("questions")
-    if raw is not None and not isinstance(raw, list): r["_questions_not_a_list"] = True; r.setdefault("_ignored", []).append(raw); raw = []
+    raw = r.get("questions") or []
+    if not isinstance(raw, list): r["_questions_not_a_list"] = True; r.setdefault("_ignored", []).append(raw); raw = []
     ok, bad = [], []
-    for q in raw or []:
+    for q in raw:
         if fresh and isinstance(q, dict): q = {k: v for k, v in q.items() if not k.startswith("_")}
         n = question_number(q.get("n")) if isinstance(q, dict) else None
-        if n is None or q.get("to") not in ADDRESSEES or not (isinstance(q.get("question"), str) and q["question"].strip()): bad.append(q); continue
-        ok.append(dict(q, n=n))
-    free, seen = max((q["n"] for q in ok), default=0) + 1, set()
-    for q in ok:
-        if q["n"] in seen: q["n"] = free; free += 1
-        seen.add(q["n"])
+        usable = n is not None and all(isinstance(q.get(f), str) and q[f].strip() for f in ("to", "question"))
+        if not usable or (fresh and q["to"] not in ADDRESSEES): bad.append(q); continue
+        ok.append(dict(q, n=n) if fresh else q)
+    if fresh:
+        free, seen = max((q["n"] for q in ok), default=0) + 1, set()
+        for q in ok:
+            if q["n"] in seen: q["n"] = free; free += 1
+            seen.add(q["n"])
     if bad: r.setdefault("_ignored", []).extend(bad)
     r["questions"] = ok
     return r
@@ -628,7 +631,7 @@ def cmd_refine(args):
     if not args: die("usage: forge refine COS-123 | show KEY | post KEY | accept KEY | answer KEY [--auto]")
     c = cfg(); sub = args[0]
     if sub == "answer":
-        if len(args) >= 4: direct_answer(c, args[1], number_arg(args[2]), args[3], "refine"); return
+        if len(args) >= 4 and not args[2].startswith("--"): direct_answer(c, args[1], number_arg(args[2]), args[3], "refine"); return
         refine_answer(c, args[1], "--auto" in args); return
     if sub in ("show", "post", "accept"):
         key = args[1]; r = load_refine(c, key) or die(f"no refinement for {key}; run `forge refine {key}` first")
@@ -1241,7 +1244,7 @@ def cmd_plan(args):
     if sub == "show":
         print((plans_dir(c) / args[1] / "plan.md").read_text()); return
     if sub == "answer":
-        if len(args) >= 4: direct_answer(c, args[1], number_arg(args[2]), args[3], "plan"); return
+        if len(args) >= 4 and not args[2].startswith("--"): direct_answer(c, args[1], number_arg(args[2]), args[3], "plan"); return
         plan_answer(c, args[1], "--auto" in args); return
     if sub == "revise":
         key, fb = args[1], args[2]

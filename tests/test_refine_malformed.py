@@ -58,7 +58,7 @@ class MalformedQuestionsTest(TrackerPostCase):
         self.fail("forge went on to plan")
 
     def test_post_ignores_malformed_questions_and_says_how_many(self):
-        self.store(BAD + [GOOD])
+        self.run_forge(["7"], model_questions=BAD + [GOOD])
         out = self.run_forge(["post", "7"], ["y"])
         self.assertIn(f"ignored {len(BAD)} malformed question(s)", out)
         sent = [l for l in self.calls if "gh issue comment" in l]
@@ -82,28 +82,49 @@ class MalformedQuestionsTest(TrackerPostCase):
         self.assertNotIn("not a list", out)
 
     def test_number_given_as_digits_is_kept_as_a_number(self):
-        self.store([dict(GOOD, n=" 2 ")])
+        self.run_forge(["7"], model_questions=[dict(GOOD, n=" 2 ")])
         self.assertEqual(self.forge.load_refine(self.c, "7")["questions"][0]["n"], 2)
 
     def test_repeated_number_is_renumbered_not_dropped(self):
-        """A numbering slip is not bad content: the question may be the blocking one, so it gets the next free number."""
-        self.store([GOOD, dict(GOOD, question="Which OS?"), dict(GOOD, n=5, question="Which version?")])
+        """A numbering slip in a fresh reply is not bad content: the question may be the blocking one, so it gets the next free number."""
+        self.run_forge(["7"], model_questions=[GOOD, dict(GOOD, question="Which OS?"), dict(GOOD, n=5, question="Which version?")])
         r = self.forge.load_refine(self.c, "7")
         self.assertEqual([(q["n"], q["question"]) for q in r["questions"]], [(2, "Which browser?"), (6, "Which OS?"), (5, "Which version?")])
         self.assertNotIn("ignored", self.run_forge(["show", "7"]))
 
-    def test_stored_questions_that_fail_the_check_are_kept_in_the_file(self):
-        """refine.json written by an earlier forge: a question it stored, with the owner's answer, must not be deleted on save."""
-        old = {"n": 3, "to": "tech lead", "question": "Which region?", "_posted": "2026-11-01", "_owner_answer": "EU"}
-        self.store([old, GOOD])
+    def test_stored_questions_are_left_as_stored(self):
+        """refine.json written by an earlier forge: what it stored, posted or answered keeps its place and number, so the planner,
+        the audit and the ticket comment still match. Only the fresh reply gets the full check."""
+        old = [{"n": 3, "to": "tech lead", "question": "Which region?", "_posted": "2026-11-01", "_owner_answer": "EU"},
+               dict(GOOD, _posted="2026-11-01"), dict(GOOD, question="Which OS?", _posted="2026-11-01"), dict(GOOD, n="4")]
+        self.store(old)
         self.run_forge(["accept", "7"])
         raw = json.loads((self.tmp / "plans" / "7" / "refine.json").read_text())
-        self.assertIn(old, raw.get("_ignored", []))
-        self.assertEqual([q["question"] for q in raw["questions"]], ["Which browser?"])
-        self.run_forge(["accept", "7"])   # loading again does not count or move it twice
+        self.assertEqual(raw["questions"], old)
+        self.assertNotIn("_ignored", raw)
+
+    def test_stored_entries_that_cannot_be_used_are_kept_in_the_file(self):
+        unusable = ["a bare string", {"n": 1, "question": "no addressee", "_owner_answer": "EU"}]
+        self.store(unusable + [GOOD])
+        self.run_forge(["accept", "7"])
+        self.run_forge(["accept", "7"])   # loading again does not move or count them twice
         raw = json.loads((self.tmp / "plans" / "7" / "refine.json").read_text())
-        self.assertEqual(raw["_ignored"].count(old), 1)
-        self.assertIn("ignored 1 malformed question(s)", self.run_forge(["show", "7"]))
+        self.assertEqual(raw["_ignored"], unusable)
+        self.assertEqual(raw["questions"], [GOOD])
+        self.assertIn("ignored 2 malformed question(s)", self.run_forge(["show", "7"]))
+
+    def test_empty_questions_of_another_type_mean_no_questions(self):
+        for empty in ({}, "", 0, False):
+            with self.subTest(repr(empty)):
+                self.store(empty)
+                self.assertNotIn("ignored", self.run_forge(["show", "7"]))
+
+    def test_auto_with_extra_arguments_still_runs_the_walkthrough(self):
+        self.store([GOOD])
+        for args in (["answer", "7", "--auto", "--yes"],):
+            with self.subTest(args), mock.patch.object(self.forge, "refine_answer", return_value=True) as walk:
+                self.run_forge(args)
+                walk.assert_called_once()
 
     def test_planted_tracking_fields_from_the_model_are_dropped(self):
         """Ticket text can steer the refiner into marking a question as already posted or answered; those fields are forge's."""
