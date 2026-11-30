@@ -466,6 +466,7 @@ def refine_path(c, key, name): return plans_dir(c) / key / name
 
 def render_refine_md(key, r):
     L = [f"# {key} — refinement", "", f"verdict: {r['verdict']}   accepted: {r.get('_accepted', False)}", "", r.get("summary", ""), ""]
+    if ignored_note(key, r): L += [ignored_note(key, r), ""]
     if r.get("questions"):
         L += ["## Questions"] + [f"{q['n']}. [{q['to']}] {q['question']}  — _{q.get('why','')}_" for q in r["questions"]] + [""]
     if proposed_edits(r):
@@ -475,9 +476,24 @@ def render_refine_md(key, r):
     if r.get("suggested_split"): L += ["## Suggested split"] + [f"- {x}" for x in r["suggested_split"]] + [""]
     return "\n".join(L)
 
+def well_formed_question(q):
+    return (isinstance(q, dict) and isinstance(q.get("n"), (int, str))
+            and all(isinstance(q.get(f), str) and q[f].strip() for f in ("to", "question")))
+
+def clean_questions(r):
+    """Keep only the refiner's well-formed questions (a dict with n, to and question); count the rest in _ignored_questions."""
+    raw = r.get("questions")
+    qs = raw if isinstance(raw, list) else [] if raw is None else [raw]
+    r["questions"] = [q for q in qs if well_formed_question(q)]
+    if len(qs) > len(r["questions"]): r["_ignored_questions"] = r.get("_ignored_questions", 0) + len(qs) - len(r["questions"])
+    return r
+
+def ignored_note(key, r):
+    return f"ignored {r['_ignored_questions']} malformed question(s) from the refiner (its raw output is in logs/refine-{key}.log)" if r.get("_ignored_questions") else ""
+
 def load_refine(c, key):
     p = refine_path(c, key, "refine.json")
-    return json.loads(p.read_text()) if p.exists() else None
+    return clean_questions(json.loads(p.read_text())) if p.exists() else None
 
 def save_refine(c, key, r):
     d = plans_dir(c) / key; d.mkdir(exist_ok=True)
@@ -590,6 +606,7 @@ def cmd_refine(args):
         if sub == "accept":
             r["_accepted"] = True; r["_accepted_at"] = now(); save_refine(c, key, r); print(f"{key} accepted as READY"); return
         if sub == "post":
+            if ignored_note(key, r): print(ignored_note(key, r))
             qs = [q for q in r.get("questions", []) if q["to"] != "tech-lead" and not q.get("_posted")]; refused = False
             if not qs: print("no reporter/platform questions left to post")
             else:
@@ -629,6 +646,7 @@ def cmd_refine(args):
     if res.returncode != 0: die(f"refiner failed, see logs/refine-{key}.log")
     ledger_record("refiner", model, key, res.stdout)
     r = extract_json(json.loads(res.stdout).get("result", ""))
+    r.pop("_ignored_questions", None); clean_questions(r)   # the count is forge's, not the model's
     prev = load_refine(c, key) or {}
     r["_accepted"] = False; r["_runs"] = prev.get("_runs", 0) + 1; r["_updated"] = now()
     save_refine(c, key, r)
@@ -785,6 +803,9 @@ def cmd_next(args):
         if rnd == 0 and r0 and r0.get("_accepted"): print(f"{key} already accepted as READY; skipping refine"); break
         cmd_refine([key])
         r = load_refine(c, key)
+        if r.get("verdict") == "READY" and ignored_note(key, r):   # one of the ignored may have been blocking: the owner decides
+            print(f"stopping: {ignored_note(key, r)}\nnext: read the log, then forge refine accept {key} && forge plan {key}, or forge next {key} to refine again")
+            return
         if r.get("verdict") == "READY" and not [q for q in r.get("questions", []) if q["to"] != "tech-lead"]:
             break
         if not refine_answer(c, key, auto): print("stopping: a refinement question needs you"); return
