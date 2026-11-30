@@ -607,7 +607,8 @@ def cmd_refine(args):
                         save_refine(c, key, r)
                     else: refused = True
             post_edits(c, key, r)
-            if refused: die(f"the tracker refused the questions comment (error above); not marked posted. Fix the tracker, then forge refine post {key}")
+            if refused: die(f"the tracker refused the questions comment (error above); not marked posted. It may have gone through anyway "
+                            f"(a timeout, say): check the ticket before running forge refine post {key} again, or it is posted twice")
             return
     key = sub
     tp = ticket_path(key)
@@ -696,8 +697,8 @@ def answer_walkthrough(questions, proposals, auto=False):
 
 def post_answers(c, key, answers, heading):
     """Post answers as one comment, printed first exactly as posted (jira_comment redacts it once). An answer holding hidden
-    content is held back whoever wrote it. Returns the answers posted. Stops if the tracker refused the comment. On a tracker
-    with no comment command nothing is posted or recorded: the refiner and planner read answers only from the ticket."""
+    content is held back whoever wrote it. Returns the answers to record. Stops if the tracker refused the comment. On a tracker
+    with no comment command nothing is posted and the answers still count, as before (see the tracker-less support issue)."""
     line = lambda n, a: f"{n}. {a}".replace("\r\n", "\n")
     held = [(n, a) for n, a in answers if hidden_parts(redact(c, line(n, a)))]
     for n, a in held: print(f"!! answer {reveal(str(n))} holds hidden content; not posted:\n{reveal(redact(c, line(n, a)))}")
@@ -706,11 +707,9 @@ def post_answers(c, key, answers, heading):
     body = heading + "\n" + "\n".join(line(n, a) for n, a in answers)
     print(reveal(redact(c, body)))
     sent = jira_comment(c, key, body)
-    if sent is False: die(f"the tracker refused the answers comment (error above); nothing recorded. The answers are printed above; fix the tracker and answer again")
-    if sent is None:
-        print(f"this tracker has no comment command, and the refiner and planner read answers only from the ticket: nothing posted or "
-              f"recorded. Add the comment above to {ticket_path(key).relative_to(ROOT)} yourself, then run forge again"); return []
-    print(f"posted {len(answers)} answer(s) on {key}")
+    if sent is False: die("the tracker refused the answers comment (error above); nothing recorded. The answers are printed above. "
+                          "It may have gone through anyway (a timeout, say): check the ticket before answering again, or it is posted twice")
+    print(f"posted {len(answers)} answer(s) on {key}" if sent else "this tracker has no comment command: nothing posted")
     return answers
 
 def print_left(key, left, props, kind):

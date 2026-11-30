@@ -72,6 +72,7 @@ class FailedCommentTest(CommentCase):
         self.assertNotEqual(stop.exception.code, 0)
         printed = getattr(self, "printed", "") + out.getvalue()
         self.assertIn("tracker refused", printed)
+        self.assertIn("may have gone through", printed)   # check before re-running, or it is posted twice
         self.assertNotIn("needs you", printed)
         return printed
 
@@ -102,8 +103,8 @@ class FailedCommentTest(CommentCase):
 
 
 class NoCommentCommandTest(CommentCase):
-    """tracker kind "none": nothing can be posted, and the refiner and planner read answers only from the ticket, so nothing
-    is recorded; forge prints the comment and says to add it to tickets/KEY.md, the file the agents read."""
+    """tracker kind "none": nothing can be posted. Answers count as they did before (the plan walkthrough hands them to the
+    planner directly), and forge says plainly that nothing was posted. Proper tracker-less support is a separate issue."""
 
     def setUp(self):
         super().setUp()
@@ -116,14 +117,19 @@ class NoCommentCommandTest(CommentCase):
         self.assertIn("no comment command", out)
         self.assertFalse(self.question().get("_posted"))
 
-    def test_answers_are_not_recorded_and_say_where_to_put_them(self):
+    def test_plan_answers_still_reach_the_planner(self):
         out, done = self.plan_answer()
-        self.assertFalse(done)
-        self.planner.assert_not_called()
-        self.assertIn("no comment command", out)
-        self.assertIn("tickets/7.md", out)
-        self.assertNotIn("recorded locally", out)
+        self.assertTrue(done)
+        self.planner.assert_called_once()
+        self.assertIn("Postgres", self.planner.call_args.args[3])
+        self.assertIn("nothing posted", out)
+        self.assertNotIn("posted 1 answer", out)
+
+    def test_refine_and_direct_answers_count_as_before(self):
         out, done = self.refine_answer()
-        self.assertFalse(done)
-        self.assertFalse(self.question().get("_answered"))
-        self.assertIn("tickets/7.md", out)
+        self.assertTrue(done)
+        self.assertTrue(self.question().get("_answered"))
+        self.assertIn("nothing posted", out)
+        self.save()
+        out, _ = self.run_forge(lambda: self.forge.cmd_refine(["answer", "7", "1", "Safari"]))
+        self.assertTrue(self.question().get("_answered"))
