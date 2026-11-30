@@ -20,6 +20,7 @@
   "plans_dir": "~/.forge/plans/my-project",
   "claude_home": "",
   "isolation": "sandbox",
+  "git_hooks": false,
   "sandbox": {
     "_help": "README, Isolation. Agents and tests see no home folder and no network beyond these.",
     "domains": ["services.gradle.org", "plugins.gradle.org", "plugins-artifacts.gradle.org", "repo.maven.apache.org", "repo1.maven.org", "dl.google.com", "maven.google.com"],

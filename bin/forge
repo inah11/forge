@@ -34,7 +34,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import difflib, json, os, random, re, shlex, shutil, subprocess, sys, tempfile, time, unicodedata, urllib.request
+import difflib, json, os, random, re, shlex, shutil, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,6 +80,7 @@ def cfg():
     if not (c.get("repo") and Path(os.path.expanduser(c["repo"])).is_dir()):
         die(f"forge.json: repo '{c.get('repo', '')}' is not a directory (set repo, or repos)")
     c["repo"] = os.path.expanduser(c["repo"])
+    harden_git(c)
     return c
 
 def die(msg, code=1):
@@ -196,9 +197,20 @@ def isolation(c):
     die(f'forge.json isolation must be "sandbox" (the default) or "off", not {v!r}')
 
 def sandbox_config(c):
-    s = {k: v for k, v in (c.get("sandbox") or {}).items() if not k.startswith("_")}
+    """forge.json sandbox, checked: a missing bracket or a wrong type stops instead of opening something."""
+    raw = c.get("sandbox") or {}
+    if not isinstance(raw, dict): die("forge.json sandbox must be an object")
+    s = {k: v for k, v in raw.items() if not k.startswith("_")}
     unknown = sorted(set(s) - set(SANDBOX_KEYS))
     if unknown: die(f"forge.json sandbox: unknown key(s) {', '.join(unknown)} (known: {', '.join(SANDBOX_KEYS)})")
+    for k, v in s.items():
+        if k in ("domains", "deny_read", "allow_read"):
+            if not (isinstance(v, list) and all(isinstance(x, str) and x for x in v)): die(f'forge.json sandbox.{k} must be a list of strings: ["..."]')
+            if k != "domains" and not all(os.path.isabs(os.path.expanduser(x)) for x in v): die(f"forge.json sandbox.{k}: paths must be absolute or start with ~")
+        elif k == "local_network":
+            if not isinstance(v, bool): die("forge.json sandbox.local_network must be true or false")
+        elif not (isinstance(v, dict) and all(isinstance(x, str) for kv in v.items() for x in kv)):
+            die(f"forge.json sandbox.{k} must be an object of strings")
     return s
 
 def sandbox_home():
@@ -208,7 +220,95 @@ def sandbox_home():
 
 def _real(p): return str(Path(os.path.expanduser(str(p))).resolve())
 
-def _tilde(text): return str(text).replace("~/", os.path.expanduser("~") + "/")
+TILDE = re.compile(r"""(?<![^\s=:,;"'])~(?=$|[/\s=:,;"'])""")   # a "~" that starts a path, alone or after = : , ; quote or space
+
+def _tilde(text): return TILDE.sub(lambda m: os.path.expanduser("~"), str(text))
+
+# Sandboxed code owns the sandbox home, also while forge, unsandboxed, writes there. So forge works only relative to folders
+# it has opened without following links (a later swap cannot redirect that), writes under a temporary name and renames, and
+# removes whatever else it finds in the way: a link, a pipe, a file where a folder goes.
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def _entry(fd, name):
+    try: return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError: return None
+
+def _remove(fd, name):
+    st = _entry(fd, name)
+    if st is None: return
+    if stat.S_ISDIR(st.st_mode):
+        sub = os.open(name, _DIR, dir_fd=fd)
+        try:
+            for child in os.listdir(sub): _remove(sub, child)
+        finally: os.close(sub)
+        os.rmdir(name, dir_fd=fd)
+    else: os.unlink(name, dir_fd=fd)
+
+def _open_dir(parts):
+    """A descriptor for sandbox_home()/parts, made as needed. The caller closes it."""
+    fd = os.open(sandbox_home(), _DIR)
+    for part in parts:
+        for _ in range(5):
+            try: below = os.open(part, _DIR, dir_fd=fd); break
+            except FileNotFoundError:
+                try: os.mkdir(part, dir_fd=fd)
+                except FileExistsError: pass
+            except OSError: _remove(fd, part)
+        else: die(f"sandbox home: cannot make a folder at {'/'.join(parts)}; something keeps replacing it")
+        os.close(fd); fd = below
+    return fd
+
+def _split(rel):
+    parts = Path(rel).parts
+    if not parts or Path(rel).is_absolute() or ".." in parts: die(f"forge.json sandbox: {rel!r} must be a path inside the sandbox home")
+    return parts
+
+def _write_file(rel, data):
+    parts = _split(rel); fd = _open_dir(parts[:-1]); name = parts[-1]; tmp = f".forge-{os.getpid()}.tmp"
+    try:
+        _remove(fd, tmp)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd), "wb") as f: f.write(data)
+        st = _entry(fd, name)
+        if st and stat.S_ISDIR(st.st_mode): _remove(fd, name)
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally: os.close(fd)
+    return sandbox_home().joinpath(*parts)
+
+def _copy_tree(src, fd, name):
+    if src.is_symlink(): os.symlink(os.readlink(src), name, dir_fd=fd)
+    elif src.is_dir():
+        os.mkdir(name, dir_fd=fd); sub = os.open(name, _DIR, dir_fd=fd)
+        try:
+            for child in src.iterdir(): _copy_tree(child, sub, child.name)
+        finally: os.close(sub)
+    else:
+        mode = src.stat().st_mode & 0o777
+        with open(src, "rb") as i, os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd), "wb") as o:
+            os.fchmod(o.fileno(), mode); shutil.copyfileobj(i, o)
+
+def _there(st): return bool(st) and (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode))   # not a link or a pipe
+
+def _copy_in(src, rel):
+    """Copy src to the sandbox home if missing: whole or not at all, so an interrupted copy is made again. A folder already
+    there gets the children it lacks."""
+    parts = _split(rel); fd = _open_dir(parts[:-1]); name = parts[-1]
+    try:
+        st = _entry(fd, name)
+        if _there(st) and stat.S_ISDIR(st.st_mode) == src.is_dir():
+            if not src.is_dir(): return
+            sub = _open_dir(parts)
+            try: missing = [x for x in src.iterdir() if not _there(_entry(sub, x.name))]
+            finally: os.close(sub)
+            for child in missing: _copy_in(child, str(Path(rel) / child.name))
+            return
+        prefix = f".forge-copying-{name}."[:180]
+        for stale in os.listdir(fd):   # left by a copy that was interrupted
+            owner = stale[len(prefix):] if stale.startswith(prefix) else ""
+            if owner.isdigit() and (int(owner) == os.getpid() or not pid_alive(int(owner))): _remove(fd, stale)
+        tmp = prefix + str(os.getpid())
+        _copy_tree(src, fd, tmp); _remove(fd, name)
+        os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally: os.close(fd)
 
 def java_options():
     """Java ignores HOME and TMPDIR: point its home and temp folders into the sandbox home too."""
@@ -216,8 +316,7 @@ def java_options():
     return f'"-Duser.home={h}" "-Djava.io.tmpdir={h / "tmp"}"'
 
 def sandbox_gitconfig():
-    p = _inside_sandbox_home("gitconfig"); p.write_text("[core]\n\texcludesFile = /dev/null\n")
-    return p
+    return _write_file("gitconfig", b"[core]\n\texcludesFile = /dev/null\n")
 
 def sandbox_env(c):
     """Tool caches inside the sandbox home, so sandboxed code never writes yours, plus forge.json sandbox.env."""
@@ -227,53 +326,101 @@ def sandbox_env(c):
     env.update({k: _tilde(v) for k, v in sandbox_config(c).get("env", {}).items()})
     return env
 
-def git_common_dir(work):
-    """Where the working folder's history lives. A worktree's .git is a file pointing into the main checkout's .git."""
-    for d in [Path(work)] + list(Path(work).parents):
-        dot = d / ".git"
-        if dot.is_dir(): return dot
-        if dot.is_file():
-            own = d / dot.read_text().split("gitdir:", 1)[-1].strip()
-            common = own / "commondir"
-            return own / common.read_text().strip() if common.exists() else own
-    return None
+def git_data(root):
+    """The git data of a mapped repo (its .git, or what that file points to). Only for folders sandboxed code cannot write."""
+    dot = Path(root) / ".git"
+    if dot.is_dir(): return dot
+    if not dot.is_file(): return None
+    own = Path(root) / dot.read_text().split("gitdir:", 1)[-1].strip()
+    common = own / "commondir"
+    return own / common.read_text().strip() if common.exists() else own
+
+def checkout_of(c, work):
+    """(mapped repo, its git data) that a folder belongs to, from forge's repo list and that repo's own worktree records,
+    never from a file in the folder itself: sandboxed code may have written it. (None, None) if it belongs to none."""
+    work = Path(_real(work))
+    for repo in list(repos(c).values()) + [c.get("repo")]:
+        if not repo: continue
+        root = Path(_real(repo)); data = git_data(root)
+        if not data: continue
+        if work == root or root in work.parents: return root, data
+        for record in (data / "worktrees").glob("*/gitdir"):   # the worktree's .git file, absolute or relative to the record
+            if _real((record.parent / record.read_text().strip()).parent) == str(work): return root, data
+    return None, None
 
 def sandbox_paths(c, cwd, also_read=()):
     """(deny_read, allow_read): your home and forge's login are unreadable; the working folder, its git data, the sandbox home,
-    folders handed to the agent and sandbox.allow_read are opened again."""
-    s = sandbox_config(c); home = _real("~"); work = _real(cwd)
-    if home == work or Path(work) in Path(home).parents: die(f"{work} holds your home folder; forge will not open it to sandboxed code")
-    git = [_real(g) for g in [git_common_dir(work)] if g]
-    deny = [home, _real(account_dir(c))] + [_real(p) for p in s.get("deny_read", [])]
-    allow = [work] + git + [str(sandbox_home())] + [_real(p) for p in also_read] + [_real(p) for p in s.get("allow_read", [])]
-    return list(dict.fromkeys(deny)), list(dict.fromkeys(allow))
+    folders handed to the agent and sandbox.allow_read are opened again. None of those may hold your home or forge's login."""
+    s = sandbox_config(c); home = Path(_real("~")); account = Path(_real(account_dir(c))); work = _real(cwd)
+    git = checkout_of(c, work)[1]   # a worktree keeps its history in the main checkout's .git
+    asked = [work] + ([_real(git)] if git else []) + [_real(p) for p in also_read] + [_real(p) for p in s.get("allow_read", [])]
+    for p in map(Path, asked):
+        if p == home or p in home.parents: die(f"{p} holds your home folder; forge will not open it to sandboxed code")
+        if p == account or p in account.parents or account in p.parents:
+            die(f"{p} holds forge's Claude login ({account}); forge will not open it to sandboxed code")
+    deny = [str(home), str(account)] + [_real(p) for p in s.get("deny_read", [])]
+    return list(dict.fromkeys(deny)), list(dict.fromkeys(asked + [str(sandbox_home())]))
 
-def _inside_sandbox_home(rel):
-    """sandbox_home()/rel for forge to write. Sandboxed code can plant symlinks there, so every one on the way is removed."""
-    parts = Path(rel).parts
-    if not parts or Path(rel).is_absolute() or ".." in parts: die(f"forge.json sandbox: {rel!r} must be a path inside the sandbox home")
-    p = sandbox_home()
-    for part in parts:
-        p = p / part
-        if p.is_symlink(): p.unlink()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
+def no_write(cwd):
+    """The working folder's .git, a folder or a pointer file: forge's own git, unsandboxed, trusts what it holds."""
+    return [str(Path(_real(cwd)) / ".git")]
+
+# ---- forge's own git, and the project instructions
+
+GIT_MARK = "FORGE_GIT_CONFIG_BASE"
+
+def harden_git(c):
+    """While isolation is on, forge's own git (unsandboxed) runs no repository hooks and no fsmonitor command: a hook may run
+    files that sandboxed code can write (.husky, a pre-commit config). forge.json "git_hooks": true keeps your hooks."""
+    if isolation(c) == "off" or GIT_MARK in os.environ: return
+    pairs = [("core.fsmonitor", "false")] + ([] if c.get("git_hooks") is True else [("core.hooksPath", os.devnull)])
+    base = int(os.environ.get("GIT_CONFIG_COUNT") or 0); os.environ[GIT_MARK] = str(base)
+    for i, (k, v) in enumerate(pairs, base): os.environ[f"GIT_CONFIG_KEY_{i}"] = k; os.environ[f"GIT_CONFIG_VALUE_{i}"] = v
+    os.environ["GIT_CONFIG_COUNT"] = str(base + len(pairs))
+
+def without_git_hardening(env):
+    """Agents and tests run sandboxed: their git behaves as usual."""
+    if GIT_MARK not in env: return env
+    base = int(env.pop(GIT_MARK))
+    for i in range(base, int(env.get("GIT_CONFIG_COUNT") or 0)): env.pop(f"GIT_CONFIG_KEY_{i}", None); env.pop(f"GIT_CONFIG_VALUE_{i}", None)
+    if base: env["GIT_CONFIG_COUNT"] = str(base)
+    else: env.pop("GIT_CONFIG_COUNT", None)
+    return env
+
+INSTRUCTIONS_LIMIT = 100_000
+
+def project_instructions(c, cwd):
+    """The repo's committed CLAUDE.md files and .claude/rules, as committed on the base branch. Claude Code does not load them
+    when repo settings are off, and the working copy may hold what an agent wrote."""
+    root = checkout_of(c, cwd)[0]
+    if not root: return ""
+    def git(*a):
+        r = subprocess.run(["git", *a], cwd=root, capture_output=True)
+        return subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode(errors="replace"), "")
+    ref = c.get("base_branch") or "HEAD"
+    if git("rev-parse", "--verify", "--quiet", ref).returncode != 0: ref = "HEAD"
+    parts, size = [], 0
+    for line in git("ls-tree", "-r", "-z", ref).stdout.split("\0"):
+        if "\t" not in line: continue
+        info, name = line.split("\t", 1)
+        if not (name == "CLAUDE.md" or name.endswith("/CLAUDE.md") or (name.startswith(".claude/rules/") and name.endswith(".md"))): continue
+        text = git("show", f"{ref}:{name}").stdout
+        if info.startswith("120000"): text = git("show", f"{ref}:{os.path.normpath(os.path.join(os.path.dirname(name), text.strip()))}").stdout   # a link
+        if size + len(text) > INSTRUCTIONS_LIMIT: parts.append(f"## {name}\n(not included: too long; read the file)"); continue
+        parts.append(f"## {name}\n{text}"); size += len(text)
+    if not parts: return ""
+    return ("# Project instructions\nThe repository's committed instruction files; follow them. One in a subfolder applies to that "
+            "folder.\n\n" + "\n\n".join(parts))
 
 def fill_sandbox_home(c):
     """sandbox.copy {source: path}: copy what is missing (a downloaded toolchain, say). sandbox.files {path: text}: write."""
     s = sandbox_config(c)
-    _inside_sandbox_home("tmp").mkdir(exist_ok=True)
+    os.close(_open_dir(["tmp"]))
     for src, rel in s.get("copy", {}).items():
-        dest = _inside_sandbox_home(rel); src = Path(_real(src))
-        if not src.exists(): continue
-        if not dest.exists(): shutil.copytree(src, dest, symlinks=True) if src.is_dir() else shutil.copy2(src, dest); continue
-        if src.is_dir() and dest.is_dir():
-            for child in src.iterdir():
-                to = _inside_sandbox_home(Path(rel) / child.name)
-                if to.exists(): continue
-                shutil.copytree(child, to, symlinks=True) if child.is_dir() else shutil.copy2(child, to)
+        _split(rel); src = Path(_real(src))
+        if src.exists(): _copy_in(src, rel)
     for rel, text in s.get("files", {}).items():
-        _inside_sandbox_home(rel).write_text(_tilde(text))
+        _write_file(rel, _tilde(text).encode())
 
 def hook_settings():
     guard = str(ROOT / "bin" / "guard.py")
@@ -290,7 +437,7 @@ def agent_settings(c, settings_file, cwd, add_dirs=(), unsandboxed=()):
     st["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False,
                      "network": {"allowedDomains": list(s.get("domains", [])), "strictAllowlist": True,
                                  "allowLocalBinding": bool(s.get("local_network", False))},
-                     "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [str(sandbox_home())]}}
+                     "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [str(sandbox_home())], "denyWrite": no_write(cwd)}}
     if unsandboxed: st["sandbox"]["excludedCommands"] = list(unsandboxed)
     st.setdefault("permissions", {})["blockReadsOutsideWorkingDirectories"] = True   # the Read tool, which the sandbox does not cover
     return st
@@ -311,7 +458,7 @@ def run_sandboxed(c, cmd, cwd, env):
     h = sandbox_home(); env = dict(env, HOME=str(h))
     deny, allow = sandbox_paths(c, cwd); s = sandbox_config(c)
     box = {"network": {"allowedDomains": list(s.get("domains", [])), "deniedDomains": [], "allowLocalBinding": bool(s.get("local_network", False))},
-           "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [_real(cwd), str(h)], "denyWrite": []}}
+           "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [_real(cwd), str(h)], "denyWrite": no_write(cwd)}}
     fd, path = tempfile.mkstemp(prefix="gate-", suffix=".json", dir=h.parent)   # outside what the sandbox may write
     try:
         with os.fdopen(fd, "w") as f: json.dump(box, f)
@@ -333,7 +480,9 @@ def claude_cmd(c, prompt_file, settings, allowed, max_turns, model=None, extra=(
            "--settings", json.dumps(agent_settings(c, settings, cwd or c["repo"], add_dirs, unsandboxed)),
            "--allowedTools", ",".join(allowed)]
     if isolation(c) != "off": cmd += ["--setting-sources", "user"]   # a repo's own settings must not loosen the sandbox
-    if prompt_file: cmd += ["--append-system-prompt", Path(prompt_file).read_text()]
+    system = [Path(prompt_file).read_text()] if prompt_file else []
+    if isolation(c) != "off": system += [t for t in [project_instructions(c, cwd or c["repo"])] if t]
+    if system: cmd += ["--append-system-prompt", "\n\n".join(system)]
     if model: cmd += ["--model", model]
     return cmd + extra
 
@@ -392,7 +541,7 @@ def agent_env(c):
     env = {k: v for k, v in os.environ.items() if k in keep or not (SECRET_ENV.search(k) or k in extra)}
     if isolation(c) != "off": env.update(sandbox_env(c))
     env["CLAUDE_CONFIG_DIR"] = str(account_dir(c))
-    return sdk_env(env)
+    return sdk_env(without_git_hardening(env))
 
 def cmd_login(args):
     """forge login [--email ADDR]: sign forge in to the Claude account its agents should use. Interactive; opens the browser like claude does."""
@@ -1943,7 +2092,8 @@ def _d_sandbox(c, ctx):
     why = srt_problem()
     if why: return [(False, "sandbox: " + why, SRT_INSTALL)]
     v = (subprocess.run(["srt", "--version"], capture_output=True, text=True).stdout or "").strip()
-    return [(v == SRT_VERSION, f"sandbox on (srt {v}, tested {SRT_VERSION})", SRT_INSTALL)]
+    hooks = "your git hooks run for forge's commits" if c.get("git_hooks") is True else 'forge\'s git skips repo hooks ("git_hooks": true to run them)'
+    return [(v == SRT_VERSION, f"sandbox on (srt {v}, tested {SRT_VERSION}); {hooks}", SRT_INSTALL)]
 
 @doctor_check("tools")
 def _d_tools(c, ctx):
@@ -3075,7 +3225,7 @@ Owner steps planned before this existed have no script: it prints their prose st
 Before running anything it checks the script against the repo: every test class a check names must exist, live in a source set forge knows how to run (test, androidTest), have a step that runs that source set marked expect_tests, and an evidence glob that covers its XML. Where the plan got that wrong it proposes the amendments (add the instrumented step, mark expect_tests, retarget the check, add the glob), applies them to this task on your yes, and records that it did.
 --from N resumes at step N keeping the evidence of earlier steps, so a failed device leg is rerun without the unit suite. --base-url overrides the server address (default http://127.0.0.1:8080 over adb reverse). --dry-run prints the commands without running.""",
   "doctor": """forge doctor [check ...] [--base-url URL]
-Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), sandbox (srt installed; warns when isolation is off), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
+Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), sandbox (srt installed; warns when isolation is off; says whether git hooks run), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
   "audit": "At forge ticket close, forge renders docs/forge/<key>/audit.md (refinement, plan, every subtask's models, rounds, verdicts, rejects, false accepts, PRs, owner runs, notional cost), plan.json, owner-run summaries and tutorial.md (the ticket in plain words; see forge help tutorial) into the code repo, shows each file and the closing comment and asks merge? [y/N]; only on y it commits them as you on forge/<key>-audit, opens the PR, squash-merges it and lists it in the closing comment (otherwise nothing is published and the issue stays open). With no files to show it still asks before posting the closing comment. Secrets are masked and links and images become plain text. Set \"audit\": false in forge.json to turn it off; that also skips the tutorial.",
   "tutorial": """forge tutorial <key>
 Regenerates docs/forge/<key>/tutorial.md, shows it, asks merge? [y/N], and on y publishes it as you on forge/<key>-tutorial (PR, squash-merge), for tickets closed before tutorials existed or a tutorial you want redone. The repo must be on the base branch.
