@@ -476,20 +476,38 @@ def render_refine_md(key, r):
     if r.get("suggested_split"): L += ["## Suggested split"] + [f"- {x}" for x in r["suggested_split"]] + [""]
     return "\n".join(L)
 
-def well_formed_question(q):
-    return (isinstance(q, dict) and isinstance(q.get("n"), (int, str))
-            and all(isinstance(q.get(f), str) and q[f].strip() for f in ("to", "question")))
+ADDRESSEES = ("reporter", "tech-lead", "platform")   # later checks compare with these exact strings
 
-def clean_questions(r):
-    """Keep only the refiner's well-formed questions (a dict with n, to and question); count the rest in _ignored_questions."""
+def question_number(n):
+    """A question's number as an int, or None: a non-negative int (not a bool) or a string of digits."""
+    if isinstance(n, bool): return None
+    if isinstance(n, int): return n if n >= 0 else None
+    return int(n.strip()) if isinstance(n, str) and n.strip().isdigit() else None
+
+def clean_questions(r, fresh=False):
+    """Keep only well-formed questions: an object with a number, an addressee forge knows, and text. A repeated number keeps
+    its first question; a questions value that is not a list is ignored whole. The rest are counted for ignored_note.
+    fresh (straight from the model): forge's own _ fields are dropped first, so ticket text cannot steer the refiner into
+    marking a question posted or answered, or the refinement accepted."""
+    if fresh:
+        for k in [k for k in r if k.startswith("_")]: del r[k]
     raw = r.get("questions")
-    qs = raw if isinstance(raw, list) else [] if raw is None else [raw]
-    r["questions"] = [q for q in qs if well_formed_question(q)]
-    if len(qs) > len(r["questions"]): r["_ignored_questions"] = r.get("_ignored_questions", 0) + len(qs) - len(r["questions"])
+    if raw is not None and not isinstance(raw, list): r["_questions_not_a_list"] = True; raw = []
+    kept, seen = [], set()
+    for q in raw or []:
+        if not isinstance(q, dict): continue
+        if fresh: q = {k: v for k, v in q.items() if not k.startswith("_")}
+        n = question_number(q.get("n"))
+        if n is None or n in seen or q.get("to") not in ADDRESSEES or not (isinstance(q.get("question"), str) and q["question"].strip()): continue
+        seen.add(n); kept.append(dict(q, n=n))
+    if len(raw or []) > len(kept): r["_ignored_questions"] = r.get("_ignored_questions", 0) + len(raw) - len(kept)
+    r["questions"] = kept
     return r
 
 def ignored_note(key, r):
-    return f"ignored {r['_ignored_questions']} malformed question(s) from the refiner (its raw output is in logs/refine-{key}.log)" if r.get("_ignored_questions") else ""
+    what = ([f"ignored {r['_ignored_questions']} malformed question(s)"] if r.get("_ignored_questions") else []) + \
+           (["ignored the refiner's questions: the questions were not a list"] if r.get("_questions_not_a_list") else [])
+    return "; ".join(what) + f" (the refiner's raw output is in logs/refine-{key}.log)" if what else ""
 
 def load_refine(c, key):
     p = refine_path(c, key, "refine.json")
@@ -646,7 +664,8 @@ def cmd_refine(args):
     if res.returncode != 0: die(f"refiner failed, see logs/refine-{key}.log")
     ledger_record("refiner", model, key, res.stdout)
     r = extract_json(json.loads(res.stdout).get("result", ""))
-    r.pop("_ignored_questions", None); clean_questions(r)   # the count is forge's, not the model's
+    if not isinstance(r, dict): die(f"the refiner's reply is not a JSON object; see logs/refine-{key}.log")
+    clean_questions(r, fresh=True)
     prev = load_refine(c, key) or {}
     r["_accepted"] = False; r["_runs"] = prev.get("_runs", 0) + 1; r["_updated"] = now()
     save_refine(c, key, r)
@@ -813,7 +832,8 @@ def cmd_next(args):
     r = load_refine(c, key)
     if r.get("verdict") != "READY":
         qs = r.get("questions", [])
-        print(f"stopping: still NOT_READY after {rnd+1} round(s); {len(qs)} open question(s), all answered in comments" if all(q.get("_answered") for q in qs) else f"stopping: still NOT_READY after {rnd+1} round(s)")
+        print(f"stopping: still NOT_READY after {rnd+1} round(s); {len(qs)} open question(s), all answered in comments" if all(q.get("_answered") for q in qs) and not ignored_note(key, r) else f"stopping: still NOT_READY after {rnd+1} round(s)")
+        if ignored_note(key, r): print(f"  {ignored_note(key, r)}; one of those may be what it still wants")
         print(f"next: forge refine show {key}   (what it still wants)")
         print(f"      forge refine accept {key} && forge plan {key}   (the questions are answered or waivable: proceed)")
         print(f"      edit the issue description to fold the answers in, then forge next {key}   (the refiner wants it in the description)")

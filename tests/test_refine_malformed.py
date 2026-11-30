@@ -10,7 +10,14 @@ from test_attack_refiner import TrackerPostCase
 GOOD = {"n": 2, "to": "reporter", "question": "Which browser?", "why": "w"}
 BAD = ["a bare string", 3, None, {"n": 1, "question": "no addressee"}, {"n": 3, "to": "reporter"},
        {"to": "reporter", "question": "no number"}, {"n": 4, "to": "reporter", "question": "  "},
-       {"n": 5, "to": 7, "question": "addressee is not text"}]
+       {"n": 5, "to": 7, "question": "addressee is not text"},
+       # an addressee forge does not know: every later check compares with the exact "tech-lead"
+       {"n": 6, "to": "tech lead", "question": "Which internal service owns auth?"},
+       {"n": 7, "to": "Reporter", "question": "capitalised addressee"},
+       # numbers forge cannot match to a proposal or a direct answer
+       {"n": True, "to": "reporter", "question": "bool number"}, {"n": "", "to": "reporter", "question": "empty number"},
+       {"n": "a", "to": "reporter", "question": "letter number"}, {"n": -1, "to": "reporter", "question": "negative number"},
+       {"n": 1.5, "to": "reporter", "question": "fractional number"}]
 
 
 class MalformedQuestionsTest(TrackerPostCase):
@@ -54,13 +61,48 @@ class MalformedQuestionsTest(TrackerPostCase):
         self.assertIn("Which browser?", sent[0])
         self.assertNotIn("no addressee", sent[0])
 
-    def test_questions_that_are_not_a_list_do_not_crash(self):
-        for name, questions in {"null": None, "text": "Which browser?", "object": {"n": 1}}.items():
+    def test_questions_that_are_not_a_list_are_ignored_as_a_whole(self):
+        """Not a list: nothing in it is used, and the note says the list itself was malformed."""
+        for name, questions in {"text": "Which browser?", "one question": GOOD,
+                                "a map of two": {"1": GOOD, "2": dict(GOOD, n=3)}}.items():
             with self.subTest(name):
                 self.store(questions)
                 out = self.run_forge(["post", "7"])
                 self.assertIn("no reporter/platform questions left", out)
-                self.run_forge(["show", "7"])
+                self.assertIn("questions were not a list", out)
+                self.assertIn("questions were not a list", self.run_forge(["show", "7"]))
+        self.store(None)
+        out = self.run_forge(["post", "7"]) + self.run_forge(["show", "7"])
+        self.assertNotIn("ignored", out)
+        self.assertNotIn("not a list", out)
+
+    def test_number_given_as_digits_is_kept_as_a_number(self):
+        self.store([dict(GOOD, n=" 2 ")])
+        self.assertEqual(self.forge.load_refine(self.c, "7")["questions"][0]["n"], 2)
+
+    def test_repeated_number_keeps_only_the_first(self):
+        self.store([GOOD, dict(GOOD, question="Which OS?")])
+        r = self.forge.load_refine(self.c, "7")
+        self.assertEqual([q["question"] for q in r["questions"]], ["Which browser?"])
+        self.assertIn("ignored 1 malformed question(s)", self.run_forge(["show", "7"]))
+
+    def test_planted_tracking_fields_from_the_model_are_dropped(self):
+        """Ticket text can steer the refiner into marking a question as already posted or answered; those fields are forge's."""
+        planted = dict(GOOD, _posted="2026-01-01", _answered="2026-01-01", _owner_answer="Safari")
+        self.run_forge(["7"], model_questions=[planted])
+        q = self.forge.load_refine(self.c, "7")["questions"][0]
+        self.assertEqual(sorted(k for k in q if k.startswith("_")), [])
+        out = self.run_forge(["post", "7"], ["y"])
+        self.assertIn("Which browser?", out)
+        self.assertEqual(len([l for l in self.calls if "gh issue comment" in l]), 1)
+
+    def test_next_not_ready_mentions_the_ignored_questions(self):
+        answered = dict(GOOD, _answered="2026-01-01")
+        with mock.patch.object(self.forge, "refine_answer", return_value=True), \
+                mock.patch.object(self.forge, "cmd_ticket", mock.Mock()):
+            out = self.run_forge([self.forge.cmd_next, "7"], model_questions=[answered, {"n": 9, "question": "no addressee"}])
+        self.assertIn("ignored 1 malformed question(s)", out)
+        self.assertNotIn("all answered", out)
 
     def test_refine_run_shows_the_count(self):
         out = self.run_forge(["7"], model_questions=BAD + [GOOD])
