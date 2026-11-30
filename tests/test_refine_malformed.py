@@ -43,13 +43,15 @@ class MalformedQuestionsTest(TrackerPostCase):
         """Run a forge command; when the refiner runs, it returns model_questions."""
         reply = {"result": json.dumps({"verdict": verdict, "summary": "s", "questions": model_questions})}
         model = subprocess.CompletedProcess(["claude"], 0, stdout=json.dumps(reply), stderr="")
+        runs = mock.Mock(return_value=model)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch("builtins.input", side_effect=list(answers)), \
-                mock.patch.object(self.forge.subprocess, "run", return_value=model), \
+                mock.patch.object(self.forge.subprocess, "run", runs), \
                 mock.patch.object(self.forge, "ledger_record", mock.Mock()), \
                 mock.patch.object(self.forge, "cmd_plan", self.planned):
             self.forge.cfg = lambda: self.c
             args[0](args[1:]) if callable(args[0]) else self.forge.cmd_refine(args)
+        self.refiner_runs = runs.call_count
         return out.getvalue()
 
     def planned(self, args):
@@ -83,10 +85,24 @@ class MalformedQuestionsTest(TrackerPostCase):
         self.store([dict(GOOD, n=" 2 ")])
         self.assertEqual(self.forge.load_refine(self.c, "7")["questions"][0]["n"], 2)
 
-    def test_repeated_number_keeps_only_the_first(self):
-        self.store([GOOD, dict(GOOD, question="Which OS?")])
+    def test_repeated_number_is_renumbered_not_dropped(self):
+        """A numbering slip is not bad content: the question may be the blocking one, so it gets the next free number."""
+        self.store([GOOD, dict(GOOD, question="Which OS?"), dict(GOOD, n=5, question="Which version?")])
         r = self.forge.load_refine(self.c, "7")
-        self.assertEqual([q["question"] for q in r["questions"]], ["Which browser?"])
+        self.assertEqual([(q["n"], q["question"]) for q in r["questions"]], [(2, "Which browser?"), (6, "Which OS?"), (5, "Which version?")])
+        self.assertNotIn("ignored", self.run_forge(["show", "7"]))
+
+    def test_stored_questions_that_fail_the_check_are_kept_in_the_file(self):
+        """refine.json written by an earlier forge: a question it stored, with the owner's answer, must not be deleted on save."""
+        old = {"n": 3, "to": "tech lead", "question": "Which region?", "_posted": "2026-11-01", "_owner_answer": "EU"}
+        self.store([old, GOOD])
+        self.run_forge(["accept", "7"])
+        raw = json.loads((self.tmp / "plans" / "7" / "refine.json").read_text())
+        self.assertIn(old, raw.get("_ignored", []))
+        self.assertEqual([q["question"] for q in raw["questions"]], ["Which browser?"])
+        self.run_forge(["accept", "7"])   # loading again does not count or move it twice
+        raw = json.loads((self.tmp / "plans" / "7" / "refine.json").read_text())
+        self.assertEqual(raw["_ignored"].count(old), 1)
         self.assertIn("ignored 1 malformed question(s)", self.run_forge(["show", "7"]))
 
     def test_planted_tracking_fields_from_the_model_are_dropped(self):
@@ -99,13 +115,39 @@ class MalformedQuestionsTest(TrackerPostCase):
         self.assertIn("Which browser?", out)
         self.assertEqual(len([l for l in self.calls if "gh issue comment" in l]), 1)
 
-    def test_next_not_ready_mentions_the_ignored_questions(self):
-        answered = dict(GOOD, _answered="2026-01-01")
-        with mock.patch.object(self.forge, "refine_answer", return_value=True), \
-                mock.patch.object(self.forge, "cmd_ticket", mock.Mock()):
-            out = self.run_forge([self.forge.cmd_next, "7"], model_questions=[answered, {"n": 9, "question": "no addressee"}])
+    def test_next_stops_after_one_run_when_not_ready_questions_were_ignored(self):
+        """Not three paid refiner runs, each overwriting the log the note points to."""
+        with mock.patch.object(self.forge, "cmd_ticket", mock.Mock()):
+            out = self.run_forge([self.forge.cmd_next, "7"], model_questions=[{"n": 9, "question": "no addressee"}])
+        self.assertEqual(self.refiner_runs, 1)
+        self.assertIn("stopping", out)
         self.assertIn("ignored 1 malformed question(s)", out)
+
+    def test_next_not_ready_with_no_questions_does_not_say_all_answered(self):
+        with mock.patch.object(self.forge, "cmd_ticket", mock.Mock()):
+            out = self.run_forge([self.forge.cmd_next, "7"], model_questions=[])
+        self.assertIn("still NOT_READY", out)
         self.assertNotIn("all answered", out)
+
+    def test_reply_with_null_or_non_object_result_stops_with_a_message(self):
+        for name, stdout in {"null result": {"result": None}, "list": [], "number result": {"result": 3}}.items():
+            with self.subTest(name):
+                model = subprocess.CompletedProcess(["claude"], 0, stdout=json.dumps(stdout), stderr="")
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), self.assertRaises(SystemExit), \
+                        mock.patch.object(self.forge.subprocess, "run", return_value=model), mock.patch.object(self.forge, "ledger_record", mock.Mock()):
+                    self.forge.cfg = lambda: self.c
+                    self.forge.cmd_refine(["7"])
+                self.assertIn("logs/refine-7.log", err.getvalue())
+
+    def test_direct_answer_with_a_non_ascii_digit_stops_with_a_message(self):
+        self.store([GOOD])
+        for kind in (self.forge.cmd_refine, self.forge.cmd_plan):
+            with self.subTest(kind.__name__):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                    kind(["answer", "7", "\u00b2", "Safari"])
+                self.assertIn("question number", err.getvalue())
 
     def test_refine_run_shows_the_count(self):
         out = self.run_forge(["7"], model_questions=BAD + [GOOD])
