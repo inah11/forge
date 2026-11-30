@@ -122,6 +122,40 @@ class ReviewGateTest(PublishCase):
         self.assertTrue([l for l in self.gh if "pr merge" in l])
         self.assertTrue((self.tmp / "tickets" / "7.closed").exists())
 
+    def test_yes_in_full_also_publishes(self):
+        out, stopped = self.close("yes")
+        self.assertFalse(stopped, out)
+        self.assertNotIn(KEY_BODY, self.published())
+
+    def test_declined_jira_style_key_names_the_whole_key(self):
+        self.tasks[0][1]["jira"] = "COS-123"
+        out, stopped = self.run_forge(lambda: self.forge.ticket_close(self.c, "COS-123"), ["n"])
+        self.assertTrue(stopped)
+        self.assertIn("forge ticket close COS-123", out)
+
+    def test_declined_superseded_close_keeps_the_reason_for_the_next_close(self):
+        self.tasks.append(("7--device", {"jira": "7", "owner": True, "goal": "check on a phone"}, {"state": "owner"}))
+        self.forge.TASKS.mkdir(parents=True, exist_ok=True)
+        out, stopped = self.run_forge(lambda: self.forge.ticket_close(self.c, "7", "12", "product changed"), ["n"])
+        self.assertTrue(stopped, out)
+        out, stopped = self.run_forge(lambda: self.forge.ticket_close(self.c, "7"), ["y"])
+        self.assertFalse(stopped, out)
+        closing = [l for l in self.gh if "issue close" in l]
+        self.assertEqual(len(closing), 1)
+        self.assertIn("product changed", closing[0])
+        self.assertIn("#12", closing[0])
+
+    def test_declined_close_after_a_tutorial_failure_leaves_the_repo_clean(self):
+        d = self.repo / "docs/forge/7"; d.mkdir(parents=True)
+        (d / "audit.md").write_text("AUDIT\n"); (d / "tutorial.md").write_text("OLD TUTORIAL\n")
+        self.git("add", "docs"); self.git("commit", "-q", "-m", "docs"); self.git("push", "-q")
+        (d / "audit.md").write_text("AUDIT, edited\n")   # so close renders again
+        self.model.side_effect = lambda *a, **k: subprocess.CompletedProcess(["claude"], 1, stdout="", stderr="boom")
+        out, stopped = self.close("n")
+        self.assertTrue(stopped, out)
+        self.assertEqual((d / "tutorial.md").read_text(), "OLD TUTORIAL\n")
+        self.assert_nothing_left_the_machine()
+
     def test_hidden_content_is_visible_in_the_review(self):
         self.tutorial = "# How it works\n\x1b[8mhidden from you\x1b[0m"
         out, _ = self.close("n")
@@ -174,6 +208,7 @@ TUTORIAL_WITH_REMOTE_CONTENT = """# How it works
 
 [r]: https://evil.test/ref.png
 bare https://evil.test/bare and www.evil.test/w and HTTP://EVIL.TEST/u
+defanging must not make links: www.(//evil.test/x) mailto:(//evil.test/p) https://(//evil.test/q) www.]:x
 """
 
 
@@ -222,6 +257,16 @@ class ScrubTest(unittest.TestCase):
                      "see Project-Docs/Release-Notes-to-Live-2 for it"):   # capitalised words in a path
             with self.subTest(text):
                 self.assertEqual(self.scrub(text), text)
+
+    def test_cut_off_encrypted_key_with_headers_is_masked(self):
+        rsa = BEGIN.replace("OPENSSH", "RSA")
+        cut = f"{rsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A1B2C3D4E5F\n\n{KEY_BODY}\nshortLast=="
+        for name, text in {"plain": cut + "\nthen the next line", "in JSON": json.dumps({"reason": cut}) + " then the next line"}.items():
+            with self.subTest(name):
+                out = self.scrub(text)
+                for part in (KEY_BODY, "Proc-Type", "DEK-Info", "0A1B2C3D4E5F", "shortLast"):
+                    self.assertNotIn(part, out)
+                self.assertIn("then the next line", out)
 
     def test_text_after_a_key_is_kept(self):
         self.assertIn("then the next line", self.scrub(PLANTED_KEY + "\nthen the next line"))

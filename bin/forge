@@ -437,7 +437,10 @@ def ticket_close(c, key, superseded_by=None, reason=""):
         if apr: prs.append(apr)
     wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
     body = f"{len(tasks) - len(wd)} subtask(s) merged; {test_cmd} green on {c['base_branch']}.\n" + "\n".join(f"- {p}" for p in prs)
-    if wd: body += f"\n\nWithdrawn, superseded by #{superseded_by or (load(wd[0], 'state.json') or {}).get('superseded_by')}: " + ", ".join(wd) + (f"\nReason: {reason}" if reason else "")
+    if wd:
+        logged = next((x for x in reversed((load(wd[0], "state.json") or {}).get("round_log", [])) if x.get("outcome") == "withdrawn"), {})
+        reason = reason or logged.get("reason", "")   # given on an earlier close the owner declined to publish
+        body += f"\n\nWithdrawn, superseded by #{superseded_by or (load(wd[0], 'state.json') or {}).get('superseded_by')}: " + ", ".join(wd) + (f"\nReason: {reason}" if reason else "")
     if tracker(c).get("kind") == "github":
         r = sh(gh_prefix(c) + f"gh issue close {shlex.quote(key)} -R {shlex.quote(tracker(c)['repo'])} --comment {shlex.quote(redact(c, body))}", check=False)
         print((r.stdout or r.stderr).strip())
@@ -1603,9 +1606,11 @@ def cmd_loop(args):
 import glob as _glob
 import xml.etree.ElementTree as _ET
 
-# A private key block (PEM, OpenSSH, PGP) to its END line; with no END, its header and the key lines after it. \\n: keys inside JSON.
+# A private key block (PEM, OpenSSH, PGP) to its END line. With no END (cut off), its header and every line after it that is
+# a key line: base64 of any length, a "Proc-Type: ..." style header, or blank. Lines end in a newline or, inside JSON, "\n".
+_KEY_LINE = r'(?:\\r|\r)?(?:\\n|\n)[ \t>|]*(?:[A-Za-z0-9+/=]+(?=\\[rn]|[\r\n"]|$)|[A-Za-z][A-Za-z-]*:[^\n\\"]*|(?=\\[rn]|[\r\n]))'
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
-                         r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:(?:\\[rn]|[\s>|])*[A-Za-z0-9+/=]{16,})*)", re.S)
+                         r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:" + _KEY_LINE + r")*)", re.S)
 TOKEN_FORMATS = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{30,}"   # GitHub, GitLab, npm
     r"|sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}"                                      # Anthropic, OpenAI, Stripe
@@ -1640,10 +1645,10 @@ def plain_links(md):
     so no unusual syntax slips past."""
     md = re.sub(r"&(?=#?[A-Za-z0-9]+;)", "& ", md)         # an entity can spell out a URL inside a link
     md = re.sub(r"<(?=[A-Za-z/!?])", "< ", md)             # HTML tags, comments, <autolinks>
-    md = md.replace("](", "] (").replace("]:", "] :")      # inline links and images; reference definitions
     md = md.replace("://", "[:]//")
     md = re.sub(r"(?i)\b(www)\.", r"\1[.]", md)
-    return re.sub(r"(?i)\b(mailto|xmpp):", r"\1[:]", md)
+    md = re.sub(r"(?i)\b(mailto|xmpp):", r"\1[:]", md)
+    return md.replace("](", "] (").replace("]:", "] :")    # last: inline links and images, reference definitions
 
 def publishable(c, md):
     """A Markdown file written into the code repo: secrets masked, links and images as text."""
@@ -2243,19 +2248,18 @@ def review_files(c, rp, rel_files, again):
         text = (rp / f).read_text(errors="replace")
         print(f"\n----- {f} -----\n{reveal(text)}")
         if hidden_parts(text): print(f"!! {f} holds hidden content, marked above as <U+...>, [HTML COMMENT: ...] or [HIDDEN MARKDOWN: ...]")
-    try: yes = input(f"\nmerge these {len(rel_files)} file(s) into {c['base_branch']}? [y/N] ").strip().lower() == "y"
+    try: yes = input(f"\nmerge these {len(rel_files)} file(s) into {c['base_branch']}? [y/N] ").strip().lower() in ("y", "yes")
     except EOFError: yes = False
     if yes: return
     for f in rel_files:
         if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: (rp / f).unlink(missing_ok=True)
     die(f"not merged: nothing was committed or pushed. {again}")
 
-def publish_files(c, rpath, branch, rel_files, subject, body):
+def publish_files(c, rpath, key, branch, rel_files, subject, body):
     """After the owner's yes, commit the given files in the repo as the owner on a fresh branch from base, push, PR, squash-merge,
     pull base. Returns PR url, or None when the files are unchanged or the commit failed."""
     rp = Path(rpath)
     if not sh(["git", "status", "--porcelain", "--"] + rel_files, cwd=rp, check=False).stdout.strip(): return None
-    key = key_from_branch(branch)
     review_files(c, rp, rel_files, f"forge tutorial {key} writes a new one." if branch.endswith("-tutorial") else
                  f"The issue is still open: forge ticket close {key} renders the files again and asks again.")
     sh(["git", "fetch", "-q", "origin"], cwd=rp, check=False, env=git_env(c))
@@ -2282,10 +2286,8 @@ def publish_files(c, rpath, branch, rel_files, subject, body):
         sh(["git", "push", "origin", "--delete", branch], cwd=rp, check=False, env=git_env(c))
         sh(["git", "branch", "-D", branch], cwd=rp, check=False)
     elif branch.endswith("-tutorial"): die(f"tutorial PR not merged automatically: {pr_url or 'no PR created'}. Merge it on GitHub.")
-    else: die(f"audit PR not merged automatically: {pr_url or 'no PR created'}. Merge it on GitHub, then re-run forge ticket close {key_from_branch(branch)}; the issue is still open.")
+    else: die(f"audit PR not merged automatically: {pr_url or 'no PR created'}. Merge it on GitHub, then re-run forge ticket close {key}; the issue is still open.")
     return pr_url
-
-def key_from_branch(branch): return branch.split("/")[-1].split("-")[0]
 
 def plan_for_repo(c, key):
     """plan.json as it lands in the repo: without the copied ticket text, scrubbed."""
@@ -2304,11 +2306,12 @@ def write_audit(c, key, rpath):
     for t, s, st in all_tasks():
         if s.get("jira") == key and (task_dir(t) / "owner-run.md").exists():
             (out / f"owner-run-{t.split('--', 1)[-1]}.md").write_text(publishable(c, (task_dir(t) / "owner-run.md").read_text()))
-    (out / "tutorial.md").unlink(missing_ok=True)   # a leftover from an earlier, unpublished run must not ship
+    tut = str((out / "tutorial.md").relative_to(rpath))   # a leftover from an earlier, unpublished run must not ship:
+    if sh(["git", "checkout", "-q", "HEAD", "--", tut], cwd=rpath, check=False).returncode != 0: (out / "tutorial.md").unlink(missing_ok=True)
     if c.get("tutorial", True): write_tutorial(c, key, rpath, audit_md)
     files = [str(p.relative_to(rpath)) for p in out.rglob("*") if p.is_file()]
     pre = commit_prefix(c, key, rpath)
-    return publish_files(c, rpath, f"forge/{key}-audit", files, f"{pre} audit: what forge did on this ticket", f"Audit log rendered by forge at ticket close: refinement, plan, every subtask's rounds, verdicts, rejects, PRs and owner runs. docs/{rel_dir.relative_to('docs')}/audit.md is the human-readable part" + ("; tutorial.md explains the ticket in plain words." if (out / "tutorial.md").exists() else "."))
+    return publish_files(c, rpath, key, f"forge/{key}-audit", files, f"{pre} audit: what forge did on this ticket", f"Audit log rendered by forge at ticket close: refinement, plan, every subtask's rounds, verdicts, rejects, PRs and owner runs. docs/{rel_dir.relative_to('docs')}/audit.md is the human-readable part" + ("; tutorial.md explains the ticket in plain words." if (out / "tutorial.md").exists() else "."))
 
 # ---------------------------------------------------------------- tutorial: the ticket explained in plain words, shipped with the audit
 
@@ -2370,7 +2373,7 @@ def cmd_tutorial(args):
     dest = write_tutorial(c, key, rpath, audit.read_text() if audit.exists() else render_audit(c, key))
     if not dest: die(f"no tutorial for {key}; the reason is in the newest logs/tutorial-{key}-*.log")
     pre = commit_prefix(c, key, rpath)
-    url = publish_files(c, rpath, f"forge/{key}-tutorial", [str(dest.relative_to(rpath))], f"{pre} tutorial: this ticket in plain words", "Plain-language tutorial regenerated by forge tutorial from the audit, the plan and the merged diffs.")
+    url = publish_files(c, rpath, key, f"forge/{key}-tutorial", [str(dest.relative_to(rpath))], f"{pre} tutorial: this ticket in plain words", "Plain-language tutorial regenerated by forge tutorial from the audit, the plan and the merged diffs.")
     print(url or f"{dest.relative_to(rpath)} is unchanged; nothing to publish")
 
 # ---------------------------------------------------------------- human side
