@@ -119,7 +119,7 @@ class AgentGitTest(SandboxCase):
         box = self.tmp / "box.json"
         box.write_text(json.dumps({"network": {"allowedDomains": [], "deniedDomains": []},
                                    "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [], "denyWrite": []}}))
-        r = subprocess.run(["srt", "-s", str(box), "-c", "git log -1 --format=%s && git status --short"],
+        r = subprocess.run(["srt", "-s", str(box), "-c", '. "$CLAUDE_ENV_FILE" && git log -1 --format=%s && git status --short'],
                            cwd=self.worktree, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("start", r.stdout)
@@ -255,11 +255,13 @@ class AgentSandboxTest(SandboxCase):
         self.assertIn(os.path.realpath("/etc/forge-secret"), box["filesystem"]["denyRead"])
         self.assertIn(str(self.home / "toolchain"), box["filesystem"]["allowRead"])
         env = self.forge.agent_env(self.c)
-        self.assertEqual(env["EXTRA"], str(self.home / "x"))
         sbh = str(self.root / "sandbox" / "home")
-        for var in ("npm_config_cache", "GRADLE_USER_HOME", "ANDROID_USER_HOME"):
-            self.assertTrue(env[var].startswith(sbh), (var, env[var]))
-        self.assertEqual(env["HOME"], str(self.home))   # Claude Code itself keeps your HOME; only its tool caches move
+        shown = subprocess.run(["bash", "-c", '. "$CLAUDE_ENV_FILE"; printf "%s\\n" "$EXTRA" "$HOME" "$npm_config_cache" "$GRADLE_USER_HOME" "$ANDROID_USER_HOME"'],
+                               env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertEqual(shown[0], str(self.home / "x"))
+        self.assertEqual(shown[1], str(self.home))   # commands keep your HOME; only their tool caches move
+        for folder in shown[2:]:
+            self.assertTrue(folder.startswith(sbh), folder)
 
     def test_only_the_refiner_tracker_read_leaves_the_sandbox(self):
         model = mock.Mock(return_value=subprocess.CompletedProcess(["claude"], 0, stdout=json.dumps(

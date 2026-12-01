@@ -88,11 +88,12 @@ Agents act on text other people write, and the test gate runs code agents have e
 | forge's test and lint gate | Anthropic's sandbox runtime, `srt` |
 
 Inside the sandbox:
-- Your home folder is unreadable (SSH keys, tokens, browser data, forge's own Claude login), except the task's worktree, its git history, forge's sandbox home and what you list in `allow_read`. The agent's Read tool is limited to its working folders the same way.
-- Writes go only to the worktree and `sandbox/home` inside forge (`HOME` for the gate; npm, Gradle and Android caches for both). The working folder's `.git` is not writable, so tests cannot plant hooks or point git elsewhere. Which git history a worktree may read comes from forge's repo list, never from files in the worktree.
+- Your home folder (SSH keys, tokens, browser data) is unreadable, and so are forge's own folder and Claude login wherever they are, except the task's worktree, its git history, forge's sandbox home and what you list in `allow_read`. The agent's Read tool is limited to its working folders the same way.
+- Writes go only to the worktree and `sandbox/home` inside forge (`HOME` for the gate; npm, Gradle and Android caches for both). The working folder's `.git` and each submodule's are not writable, so tests cannot plant hooks or point git elsewhere, and `sandbox/home` cannot itself be removed or replaced. Which git history a worktree may read comes from forge's repo list, never from files in the worktree.
 - No network except the domains you list.
-- A repo's own Claude settings are not loaded, so they cannot loosen this. That also stops Claude Code loading the repo's `CLAUDE.md`, so forge passes agents the `CLAUDE.md` files and `.claude/rules/*.md` as committed on the base branch. Uncommitted edits and `CLAUDE.local.md` are not passed, and `@file` imports are not expanded (agents can read the file).
-- forge's own git, which runs unsandboxed, skips repository hooks and fsmonitor, since a hook can run files a sandbox wrote (`.husky`, a pre-commit config). This includes your commit hooks on `forge approve` and `forge ticket close`; `"git_hooks": true` in forge.json runs them again.
+- The tool cache folders, a plain git config and `sandbox.env` are set for sandboxed commands only (agents' commands get them through `CLAUDE_ENV_FILE`). Claude Code and `srt` themselves run unsandboxed and are not pointed at anything a sandbox can write.
+- A repo's own Claude settings are not loaded, so they cannot loosen this. That also stops Claude Code loading the repo's `CLAUDE.md`, so forge passes agents the `CLAUDE.md` files and `.claude/rules/*.md` as committed on the base branch (origin's copy, which worktrees are built from, when there is one). Uncommitted edits and `CLAUDE.local.md` are not passed, and `@file` imports are not expanded (agents can read the file).
+- forge's own git, which runs unsandboxed, skips repository hooks and fsmonitor, since a hook can run files a sandbox wrote (`.husky`, a pre-commit config). This includes your commit hooks on `forge approve` and `forge ticket close`; `"git_hooks": true` in forge.json runs them again. Your own scripts under `forge owner run` keep your hooks.
 - If the sandbox cannot start, nothing runs: the gate reports `env` and says why.
 
 **Prerequisites** (forge does not ship them):
@@ -104,7 +105,7 @@ Inside the sandbox:
 
 `install.sh` offers to install `srt`; `forge doctor` checks it.
 
-forge refuses to open to a sandbox any folder that holds your home folder or forge's Claude login, so keep forge outside the repos it works on (or set `claude_home` elsewhere). A wrong type in `sandbox`, such as a string where a list belongs, stops forge.
+forge refuses to open to a sandbox any folder that holds your home folder, forge's Claude login or forge's own folder, so keep forge outside the repos it works on. A wrong type in `sandbox`, such as a string where a list belongs, stops forge. If something in `sandbox/home` is locked so that forge cannot clear it, forge stops and says what to remove.
 
 **forge.json.** `isolation` is `"sandbox"` (default) or `"off"`; `off` runs everything with your file and network access, and `forge status` and `forge doctor` warn about it. (`"user"`, a separate macOS user, is not available yet.) The `sandbox` keys, all optional:
 
@@ -114,8 +115,8 @@ forge refuses to open to a sandbox any folder that holds your home folder or for
 | `local_network` | allow localhost ports (Gradle needs it; it also exposes your local services) |
 | `allow_read` | folders under your home to open, read-only (toolchains, SDKs). Bash and the gate only, not the Read tool. |
 | `deny_read` | further paths to hide, outside your home |
-| `env` | variables for agents and the gate (a `~` that starts a path is expanded, here and in `files`) |
-| `copy` | `{"source": "path in sandbox home"}`: copied there when missing, whole or not at all |
+| `env` | variables for agents' commands and the gate (a `~` that starts a path is expanded, here and in `files`) |
+| `copy` | `{"source": "path in sandbox home"}` (source absolute or `~`): whatever is missing there is added, however deep, each file whole or not at all; what is there is kept |
 | `files` | `{"path in sandbox home": "text"}`: written there |
 
 An npm project:

@@ -11,8 +11,10 @@ SRT_PKG="@anthropic-ai/sandbox-runtime@0.0.83"   # must match SRT_VERSION in bin
 if ! command -v srt >/dev/null; then
   echo "forge runs agents and tests sandboxed, which needs srt ($SRT_PKG)."
   read -rp "Install it now with npm install -g? [y/N] " ANSWER
-  if [ "$ANSWER" = y ] || [ "$ANSWER" = Y ]; then npm install -g "$SRT_PKG"
-  else echo "Not installed. forge will not run tests until it is, unless forge.json sets \"isolation\": \"off\"."; fi
+  if [ "$ANSWER" = y ] || [ "$ANSWER" = Y ]; then
+    npm install -g "$SRT_PKG" || echo "Could not install srt (see npm's message above); setup continues."
+  fi
+  command -v srt >/dev/null || echo "srt is not installed. forge will not run tests until it is (npm install -g $SRT_PKG), unless forge.json sets \"isolation\": \"off\"."
 fi
 
 if grep -q '/ABSOLUTE/PATH/TO/REPO' "$HERE/forge.json"; then
