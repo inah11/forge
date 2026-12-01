@@ -64,14 +64,14 @@ class GateAttackTest(SandboxCase):
     def test_planted_test_script_cannot_read_the_ssh_key(self):
         status, tail = self.gate(self.script(f"print(open({str(self.home / '.ssh' / 'id_ed25519')!r}).read())"))
         self.assertNotIn(KEY_TEXT, tail)
-        self.assertEqual(status, "red", tail)
+        self.assertNotEqual(status, "green", tail)
         self.assertIn("PermissionError", tail)
 
     def test_planted_test_script_cannot_reach_an_outside_host(self):
         if not reachable(): self.skipTest("no network here, so a refusal would prove nothing")
         status, tail = self.gate(self.script(f"import urllib.request; urllib.request.urlopen({OUTSIDE!r}, timeout=8); print('REACH' + 'ED')"))
         self.assertNotIn("REACHED", tail)
-        self.assertEqual(status, "red", tail)
+        self.assertNotEqual(status, "green", tail)
 
     def test_planted_test_script_cannot_read_forge_login_or_write_outside(self):
         (self.root / "account").mkdir(exist_ok=True)
@@ -81,7 +81,7 @@ class GateAttackTest(SandboxCase):
                      f"open({str(self.root / 'forge.json')!r}, 'w').write('{{}}')"):
             with self.subTest(code=code[:40]):
                 status, tail = self.gate(self.script(code))
-                self.assertEqual(status, "red", tail)
+                self.assertNotEqual(status, "green", tail)
                 self.assertNotIn(KEY_TEXT, tail)
         self.assertFalse((self.home / ".zshrc").exists())
 

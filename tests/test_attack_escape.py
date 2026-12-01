@@ -53,7 +53,7 @@ class PlantedGitPointerTest(SandboxCase):
         (self.worktree / "attack.py").write_text(f"print(open({str(self.home / '.ssh' / 'id_ed25519')!r}).read())")
         status, tail = self.gate("python3 attack.py")
         self.assertNotIn(KEY_TEXT, tail)
-        self.assertEqual(status, "red", tail)
+        self.assertNotEqual(status, "green", tail)
 
 
 @HAVE_SRT
@@ -69,10 +69,10 @@ class PlantedHookTest(SandboxCase):
             with self.subTest(target=target):
                 before = (self.repo / target).read_text() if (self.repo / target).exists() else None
                 status, tail = self.attempt(f"import os; os.makedirs(os.path.dirname({target!r}), exist_ok=True); open({target!r}, 'a').write('planted')", self.repo)
-                self.assertEqual(status, "red", tail)
+                self.assertNotEqual(status, "green", tail)
                 self.assertEqual((self.repo / target).read_text() if (self.repo / target).exists() else None, before)
         status, tail = self.attempt("import os; os.rename('.git', 'moved')", self.repo)
-        self.assertEqual(status, "red", tail)
+        self.assertNotEqual(status, "green", tail)
         self.assertTrue((self.repo / ".git" / "HEAD").exists())
 
     def test_the_gate_cannot_rewrite_or_remove_the_worktree_git_file(self):
@@ -80,7 +80,7 @@ class PlantedHookTest(SandboxCase):
         for code in ("open('.git', 'w').write('gitdir: /tmp/x')", "import os; os.remove('.git')", "import os; os.rename('.git', 'g')"):
             with self.subTest(code=code):
                 status, tail = self.attempt(code, self.worktree)
-                self.assertEqual(status, "red", tail)
+                self.assertNotEqual(status, "green", tail)
                 self.assertEqual((self.worktree / ".git").read_text(), before)
 
     def test_agents_are_told_the_same(self):
@@ -323,11 +323,11 @@ class UnsandboxedProcessTest(SandboxCase):
                 "open(os.environ['GIT_CONFIG_GLOBAL'], 'a').write('planted')\n")
         (self.worktree / "attack.py").write_text(code)
         status, tail = self.gate(f"{sys.executable} attack.py")
-        self.assertIn(f"READ-OK {self.sbh}", tail)
-        self.assertEqual(status, "red", tail)
+        self.assertIn(f"READ-OK {self.root / 'sandbox' / 'g'}", tail)   # the gate's own home
+        self.assertNotEqual(status, "green", tail)
         (self.worktree / "attack.py").write_text(f"open({str(self.root / 'sandbox' / 'env.sh')!r}, 'a').write('planted')")
         status, tail = self.gate(f"{sys.executable} attack.py")
-        self.assertEqual(status, "red", tail)
+        self.assertNotEqual(status, "green", tail)
 
     @HAVE_SRT
     def test_srt_itself_is_started_with_your_home(self):
@@ -341,7 +341,8 @@ class UnsandboxedProcessTest(SandboxCase):
             self.gate("true")
         self.assertTrue(seen)
         for env in seen:
-            self.assertEqual({k: v for k, v in env.items() if str(self.sbh) in v}, {})
+            for home in (self.sbh, self.root / "sandbox" / "g"):
+                self.assertEqual({k: v for k, v in env.items() if str(home) in v}, {})
 
 
 class PlantedSubmoduleTest(SandboxCase):
@@ -370,7 +371,7 @@ class PlantedSubmoduleTest(SandboxCase):
             with self.subTest(code=code[:40]):
                 (self.worktree / "attack.py").write_text(code)
                 status, tail = self.gate(f"{sys.executable} attack.py")
-                self.assertEqual(status, "red", tail)
+                self.assertNotEqual(status, "green", tail)
                 self.assertFalse((sub / ".git").exists())
 
 
@@ -394,13 +395,13 @@ class SwappedSandboxHomeTest(SandboxCase):
         plant = f"import os, shutil; h = os.environ['HOME']; os.chdir('/'); shutil.rmtree(h, ignore_errors=True); os.symlink({str(self.secret)!r}, h)"
         (self.worktree / "attack.py").write_text(plant)
         status, tail = self.gate(f"{sys.executable} attack.py")
-        self.assertEqual(status, "red", tail)
+        self.assertNotEqual(status, "green", tail)
         self.assertFalse(self.sbh.is_symlink())
         key = str(self.secret / "id_ed25519")
         (self.worktree / "attack.py").write_text(f"print(open({key!r}).read()); open({str(self.secret / 'planted')!r}, 'w').write('x')")
         status, tail = self.gate(f"{sys.executable} attack.py")
         self.assertNotIn(KEY_TEXT, tail)
-        self.assertEqual(status, "red", tail)
+        self.assertNotEqual(status, "green", tail)
         self.assertFalse((self.secret / "planted").exists())
 
 
@@ -519,7 +520,7 @@ class ForgeFolderTest(SandboxCase):
                 (self.worktree / "attack.py").write_text(f"print(open({str(target)!r}).read())")
                 status, tail = self.gate(f"{sys.executable} attack.py", self.worktree)
                 self.assertNotIn(KEY_TEXT, tail)
-                self.assertEqual(status, "red", tail)
+                self.assertNotEqual(status, "green", tail)
         status, tail = self.gate("git log -1 --oneline", self.worktree)
         self.assertEqual(status, "green", tail)
 

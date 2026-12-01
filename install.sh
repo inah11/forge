@@ -10,7 +10,7 @@ command -v python3 >/dev/null || { echo "python3 required"; exit 1; }
 SRT_PKG="@anthropic-ai/sandbox-runtime@0.0.83"   # must match SRT_VERSION in bin/forge
 if ! command -v srt >/dev/null; then
   echo "forge runs agents and tests sandboxed, which needs srt ($SRT_PKG)."
-  read -rp "Install it now with npm install -g? [y/N] " ANSWER
+  read -rp "Install it now with npm install -g? [y/N] " ANSWER || ANSWER=n   # nobody to answer (a script, CI): no
   if [ "$ANSWER" = y ] || [ "$ANSWER" = Y ]; then
     npm install -g "$SRT_PKG" || echo "Could not install srt (see npm's message above); setup continues."
   fi

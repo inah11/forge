@@ -11,8 +11,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-class FailedSrtInstallTest(unittest.TestCase):
-    def test_setup_continues_when_npm_fails(self):
+class InstallWithoutSrtTest(unittest.TestCase):
+    def install(self, repo_line, answers):
+        """Run a copy of the installer on a PATH without srt, where npm fails."""
         tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         copy, bin_dir, repo = tmp / "forge", tmp / "bin", tmp / "app"
@@ -20,19 +21,28 @@ class FailedSrtInstallTest(unittest.TestCase):
         shutil.copy(ROOT / "install.sh", copy)
         for name in ("bin", "prompts"):
             shutil.copytree(ROOT / name, copy / name)
-        (copy / "forge.json").write_text(json.dumps({"repo": "/ABSOLUTE/PATH/TO/REPO", "test_cmd": "true"}))
+        (copy / "forge.json").write_text(json.dumps({"repo": repo_line or str(repo), "test_cmd": "true"}))
         for tool in ("bash", "chmod", "dirname", "grep", "git"):
             os.symlink(shutil.which(tool), bin_dir / tool)
         os.symlink(sys.executable, bin_dir / "python3")
         for name, code in (("claude", 0), ("npm", 1)):
             (bin_dir / name).write_text(f"#!/bin/sh\nexit {code}\n"); (bin_dir / name).chmod(0o755)
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        # srt is not on this PATH; `read -p` takes both answers from the pipe
-        r = subprocess.run(["bash", str(copy / "install.sh")], input=f"y\n{repo}\n", capture_output=True, text=True,
+        r = subprocess.run(["bash", str(copy / "install.sh")], input=answers.replace("REPO", str(repo)), capture_output=True, text=True,
                            env={"PATH": str(bin_dir), "HOME": str(tmp)})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r, json.loads((copy / "forge.json").read_text()), repo
+
+    def test_setup_continues_when_npm_fails(self):
+        r, conf, repo = self.install("/ABSOLUTE/PATH/TO/REPO", "y\nREPO\n")
         self.assertIn("could not install", r.stdout.lower())
-        self.assertEqual(json.loads((copy / "forge.json").read_text())["repo"], str(repo))
+        self.assertEqual(conf["repo"], str(repo))
+
+    def test_setup_finishes_with_nobody_to_answer(self):
+        r, _, _ = self.install(None, "")
+        self.assertIn("srt is not installed", r.stdout)
+        self.assertNotIn("could not install", r.stdout.lower())   # no answer is a no
+        self.assertIn("Add to your shell profile", r.stdout)
 
 
 if __name__ == "__main__":
