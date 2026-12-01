@@ -3,7 +3,9 @@ the gate, and the sandbox's own refusals must not be reported as code failures. 
 
 The tests that start a real sandbox (srt) skip where it is not installed.
 """
+import contextlib
 import errno
+import io
 import json
 import os
 import shutil
@@ -116,41 +118,74 @@ class GateHomeTest(SandboxCase):
 
 
 class SandboxRefusalTest(SandboxCase):
-    """Real messages from srt 0.0.83: a refusal is the environment's doing, so no worker is sent to "fix" the code."""
+    """A refusal that is certainly the sandbox's (messages from srt 0.0.83) is the environment's doing, so no worker is sent to
+    "fix" the code. Words a test suite can print by itself are not enough."""
 
     REFUSED = (
-        "PermissionError: [Errno 1] Operation not permitted: '/Users/o/.ssh/x'",
-        "/bin/bash: line 6: /Users/o/planted: Operation not permitted",
-        "Error: EPERM: operation not permitted, open '/Users/o/x'",
-        "java.nio.file.FileSystemException: /Users/o/x: Operation not permitted",
+        "PermissionError: [Errno 1] Operation not permitted: '{out}/.ssh/x'",
+        "/bin/bash: line 6: {out}/planted: Operation not permitted",
+        "cat: {out}/.ssh/x: Operation not permitted",
+        "Error: EPERM: operation not permitted, open '{out}/x'",
+        "java.nio.file.FileSystemException: {out}/x: Operation not permitted",
+        "java.io.FileNotFoundException: {out}/x (Operation not permitted)",
+        "PermissionError: [Errno 1] Operation not permitted: '.git/config'",
+        "PermissionError: [Errno 1] Operation not permitted: 'inside' -> '{out}/moved'",
         "OSError: Tunnel connection failed: 403 host is not on the allow list",
         "npm error 403 403 host is not on the allow list - GET https://registry.npmjs.org/left-pad",
         'java.io.IOException: Unable to tunnel through proxy. Proxy returns "HTTP/1.1 403 host is not on the allow list"',
         "curl: (56) CONNECT tunnel failed, response 403",
         "Connection blocked by network allowlist",
-        "  [cause]: Error: getaddrinfo ENOTFOUND example.com",
+        "Error: listen EPERM: operation not permitted 127.0.0.1",
+        "java.net.SocketException: Operation not permitted",
+    )
+    ORDINARY = (
+        "AssertionError: 1 != 2",
+        "expected 403 Forbidden, got 200",
+        "  [cause]: Error: getaddrinfo ENOTFOUND bad.invalid",
         "socket.gaierror: [Errno 8] nodename nor servname provided, or not known",
+        "✓ rejects with 'Operation not permitted' when the user may not delete",
+        "PermissionError: [Errno 1] Operation not permitted",
+        "PermissionError: [Errno 1] Operation not permitted: '{work}/tmp/file'",
+        "Error: EPERM: operation not permitted, chown 'tmp/file'",
+        "chmod: ./tmp/file: Operation not permitted",
+        "npm warn tar TAR_ENTRY_ERROR EPERM: operation not permitted, open '{out}/node_modules/x/.vscode/launch.json'",
+        "npm WARN cleanup  [Error: EPERM: operation not permitted, rmdir '{out}/x']",
     )
 
-    def status(self, output, code=1):
-        done = subprocess.CompletedProcess([], code, output, "")
+    def status(self, line, code=1):
+        work = str(self.worktree)
+        done = subprocess.CompletedProcess([], code, f"running\n{line.format(out=self.home, work=work)}\n1 failed", "")
+        done.box = {"denyRead": [str(self.home)], "allowRead": [work], "allowWrite": [work], "denyWrite": [work + "/.git"]}
         with mock.patch.object(self.forge, "run_sandboxed", lambda *a: (done, None)):
             return self.gate("tests")[0]
 
     def test_a_refusal_is_env_not_red(self):
         for line in self.REFUSED:
             with self.subTest(line):
-                self.assertEqual(self.status(f"running\n{line}\n1 failed"), "env")
+                self.assertEqual(self.status(line), "env")
 
-    def test_ordinary_failures_and_npm_warnings_stay_red(self):
-        warned = "npm warn tar TAR_ENTRY_ERROR EPERM: operation not permitted, open '/w/node_modules/x/.vscode/launch.json'"
-        for output in ("AssertionError: 1 != 2", "expected 403 Forbidden, got 200", f"{warned}\nAssertionError: 1 != 2",
-                       f"npm WARN cleanup  [Error: EPERM: operation not permitted]\n2 tests failed"):
-            with self.subTest(output):
-                self.assertEqual(self.status(output), "red")
+    def test_ordinary_failures_stay_red(self):
+        for line in self.ORDINARY:
+            with self.subTest(line):
+                self.assertEqual(self.status(line), "red")
 
     def test_a_passing_run_is_green_whatever_it_prints(self):
         self.assertEqual(self.status(self.REFUSED[0], code=0), "green")
+
+    @HAVE_SRT
+    def test_real_refusals_from_the_sandbox_are_recognised(self):
+        key = str(self.home / ".ssh" / "id_ed25519")
+        for cmd in (f"cat '{key}'", f"echo x > '{self.home / 'planted'}'", f"{sys.executable} -c \"open('{key}')\"",
+                    "echo x > .git", "curl -sS https://example.com",
+                    f"{sys.executable} -c \"import urllib.request as u; u.urlopen('https://example.com', timeout=8)\""):
+            with self.subTest(cmd[:60]):
+                status, tail = self.gate(cmd)
+                self.assertEqual(status, "env", tail)
+
+    @HAVE_SRT
+    def test_a_real_failure_that_talks_about_permissions_stays_red(self):
+        status, tail = self.gate("echo 'ok: rejects with Operation not permitted'; echo 'getaddrinfo ENOTFOUND bad.invalid'; exit 1")
+        self.assertEqual(status, "red", tail)
 
 
 class LfsPushTest(SandboxCase):
@@ -159,48 +194,67 @@ class LfsPushTest(SandboxCase):
     def setUp(self):
         super().setUp()
         self.log = self.tmp / "calls"; bin_dir = self.tmp / "bin"; bin_dir.mkdir()
-        (bin_dir / "git-lfs").write_text(f'#!/bin/sh\necho "lfs $*" >> {self.log}\nexit "${{LFS_EXIT:-0}}"\n'); (bin_dir / "git-lfs").chmod(0o755)
-        p = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}); p.start(); self.addCleanup(p.stop)
+        (bin_dir / "git-lfs").write_text(
+            '#!/bin/sh\n[ -n "$LFS_MISSING" ] && exit 127\n'
+            f'case "$1" in version) exit 0;; ls-files) [ -n "$LFS_TRACKED" ] && echo "abc123 * big.png"; exit 0;; esac\n'
+            f'echo "lfs $*" >> {self.log}\nexit "${{LFS_EXIT:-0}}"\n')
+        (bin_dir / "git-lfs").chmod(0o755)
+        p = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}", "LFS_TRACKED": "1"}); p.start(); self.addCleanup(p.stop)
         self.origin = self.tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True)
         git(self.repo, "remote", "add", "origin", str(self.origin))
 
-    def use_lfs(self, folder="."):
+    def mention_lfs(self, folder="."):
         d = self.worktree / folder; d.mkdir(exist_ok=True)
         (d / ".gitattributes").write_text("*.png filter=lfs diff=lfs merge=lfs -text\n")
         git(self.worktree, "add", "-A"); git(self.worktree, "commit", "-q", "-m", "lfs")
 
     def push(self):
         self.forge.harden_git(self.c)
-        return quiet(self.forge.push_branch, self.c, str(self.worktree), "feat/7")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            r = self.forge.push_branch(self.c, str(self.worktree), "feat/7")
+        self.said = out.getvalue()
+        return r
 
     def calls(self): return self.log.read_text().splitlines() if self.log.exists() else []
 
     def pushed(self): return subprocess.run(["git", "rev-parse", "--verify", "--quiet", "feat/7"], cwd=self.origin, capture_output=True).returncode == 0
 
     def test_large_files_are_uploaded_before_the_push(self):
-        for folder in (".", "assets"):
-            with self.subTest(folder=folder):
-                self.log.unlink(missing_ok=True); self.use_lfs(folder)
-                self.assertEqual(self.push().returncode, 0)
-                self.assertIn("lfs push origin feat/7", self.calls())
-                self.assertTrue(self.pushed())
+        self.assertEqual(self.push().returncode, 0)   # tracked files count, wherever the attributes are written
+        self.assertEqual(self.calls(), ["lfs push origin feat/7"])
+        self.assertTrue(self.pushed())
 
     def test_a_failed_upload_stops_the_push(self):
-        self.use_lfs()
         with mock.patch.dict(os.environ, {"LFS_EXIT": "2"}):
             self.assertNotEqual(self.push().returncode, 0)
         self.assertFalse(self.pushed())
 
-    def test_nothing_extra_without_lfs_or_when_your_hooks_run(self):
-        self.assertEqual(self.push().returncode, 0)
+    def test_without_git_lfs_forge_pushes_and_says_so(self):
+        for folder in (".", "assets"):
+            with self.subTest(folder=folder), mock.patch.dict(os.environ, {"LFS_MISSING": "1"}):
+                self.mention_lfs(folder)
+                self.assertEqual(self.push().returncode, 0)
+                self.assertIn("git-lfs", self.said); self.assertTrue(self.pushed())
+
+    def test_without_git_lfs_and_without_a_mention_nothing_is_said(self):
+        with mock.patch.dict(os.environ, {"LFS_MISSING": "1"}):
+            self.assertEqual(self.push().returncode, 0)
+        self.assertEqual(self.said, "")
+
+    def test_a_leftover_attribute_with_no_tracked_files_uploads_nothing(self):
+        self.mention_lfs()
+        with mock.patch.dict(os.environ, {"LFS_TRACKED": ""}):
+            self.assertEqual(self.push().returncode, 0)
         self.assertEqual(self.calls(), [])
-        self.use_lfs()
+
+    def test_nothing_extra_when_your_hooks_run(self):
         for conf in ({"git_hooks": True}, {"isolation": "off"}):
             with self.subTest(conf=conf), mock.patch.dict(os.environ):
                 self.c = dict(self.c, **conf)
                 self.assertEqual(self.push().returncode, 0)
-                self.assertNotIn("lfs push origin feat/7", self.calls())
+                self.assertEqual(self.calls(), [])
 
     def test_every_branch_forge_pushes_goes_through_it(self):
         source = (Path(__file__).resolve().parent.parent / "bin" / "forge").read_text()

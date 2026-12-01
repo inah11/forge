@@ -362,12 +362,17 @@ def _staging():
     return fd, f"{os.getpid()}.{os.urandom(4).hex()}"
 
 def _move_in(staging, tmp, fd, name):
-    """Rename a staged file or folder into place, over whatever is there."""
-    new, old = _entry(staging, tmp), _entry(fd, name)
-    if old and (stat.S_ISDIR(old.st_mode) or stat.S_ISDIR(new.st_mode)): _remove(fd, name)
-    try: os.replace(tmp, name, src_dir_fd=staging, dst_dir_fd=fd)
-    except OSError as e:
-        if e.errno not in (errno.ENOTEMPTY, errno.EEXIST): raise   # those two: another forge process put the folder there first
+    """Rename a staged file or folder into place, over whatever is there. Sandboxed code running now can put something in the way
+    again, so try a few times, then say so."""
+    folder = stat.S_ISDIR(_entry(staging, tmp).st_mode)
+    for _ in range(5):
+        old = _entry(fd, name)
+        if old and (folder or stat.S_ISDIR(old.st_mode)): _remove(fd, name)
+        try: os.replace(tmp, name, src_dir_fd=staging, dst_dir_fd=fd); return
+        except OSError as e:
+            if e.errno not in (errno.EISDIR, errno.ENOTDIR, errno.ENOTEMPTY, errno.EEXIST): raise
+            if folder and e.errno in (errno.ENOTEMPTY, errno.EEXIST): return   # another forge process put the folder there first
+    die(f"sandbox home: cannot write {name}; something keeps replacing it")
 
 def _write_file(home, rel, data):
     parts = _split(rel); fd = _open_dir(home, parts[:-1])
@@ -386,7 +391,7 @@ def _copy_tree(src, fd, name):
         try:
             for child in src.iterdir(): _copy_tree(child, sub, child.name)
         finally: os.close(sub)
-    else:
+    elif src.is_file():
         mode = src.stat().st_mode & 0o777
         with open(src, "rb") as i, os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd), "wb") as o:
             os.fchmod(o.fileno(), mode); shutil.copyfileobj(i, o)
@@ -395,6 +400,7 @@ def _there(st): return bool(st) and (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st
 
 def _add_missing(src, fd, name):
     """Add to fd/name what src has and it lacks, however deep. Each missing file or folder appears whole or not at all."""
+    if not (src.is_symlink() or src.is_dir() or src.is_file()): return   # a pipe or a socket: nothing to copy
     st = _entry(fd, name)
     if src.is_symlink():
         if st and stat.S_ISLNK(st.st_mode) and os.readlink(name, dir_fd=fd) == os.readlink(src): return
@@ -460,9 +466,9 @@ def checkout_of(c, work):
     """(mapped repo, its git data) that a folder belongs to, from forge's repo list and that repo's own worktree records,
     never from a file in the folder itself: sandboxed code may have written it. (None, None) if it belongs to none."""
     work = Path(_real(work))
-    for repo in list(repos(c).values()) + [c.get("repo")]:
-        if not repo: continue
-        root = Path(_real(repo)); data = git_data(root)
+    roots = {Path(_real(r)) for r in list(repos(c).values()) + [c.get("repo")] if r}
+    for root in sorted(roots, key=lambda r: (-len(r.parts), str(r))):   # a repo inside another comes first
+        data = git_data(root)
         if not data: continue
         if work == root or root in work.parents: return root, data
         for record in (data / "worktrees").glob("*/gitdir"):   # the worktree's .git file, absolute or relative to the record
@@ -504,6 +510,91 @@ def no_write(cwd, home=None):
     work = _real(cwd)
     return [str(Path(work) / ".git")] + submodule_pointers(work) + [str((home or sandbox_home()) / KEEP)]
 
+# ---- files in a repository checkout. Sandboxed code writes there (a worktree; the main checkout, where the gate runs at ticket
+# close) and forge reads and writes there unsandboxed: no link on the way is followed, and only ordinary files are used.
+
+REPO_READ_LIMIT = 2_000_000   # bytes
+
+def _repo_parent(root, rel, make=False):
+    """(descriptor of the folder holding root/rel, its name there). OSError if anything on the way is a link or not a folder."""
+    parts = Path(rel).parts
+    if not parts or Path(rel).is_absolute() or ".." in parts: raise OSError(errno.EINVAL, "not a path inside the checkout")
+    fd = os.open(os.path.realpath(root), _DIR)
+    try:
+        for part in parts[:-1]:
+            if make:
+                try: os.mkdir(part, dir_fd=fd)
+                except FileExistsError: pass
+            below = os.open(part, _DIR, dir_fd=fd); os.close(fd); fd = below
+    except BaseException: os.close(fd); raise
+    return fd, parts[-1]
+
+def repo_read(root, rel, limit=REPO_READ_LIMIT):
+    """Up to limit + 1 bytes of root/rel (one over tells the caller there is more). None if there is no such file, or if forge
+    will not read it, which it says."""
+    try:
+        fd, name = _repo_parent(root, rel)
+        try: f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)   # NONBLOCK: a pipe must not hang forge
+        finally: os.close(fd)
+        try:
+            if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.EINVAL, "not an ordinary file")
+            with os.fdopen(f, "rb", closefd=False) as h: return h.read(limit + 1)
+        finally: os.close(f)
+    except FileNotFoundError: return None
+    except OSError as e:
+        print(f"forge: not reading {Path(root) / rel}: a link, or not an ordinary file ({e.strerror})", file=sys.stderr); return None
+
+def repo_text(root, rel, limit=REPO_READ_LIMIT):
+    data = repo_read(root, rel, limit)
+    return None if data is None else data[:limit].decode(errors="replace")
+
+def repo_write(root, rel, data, mode=None):
+    """root/rel as a new ordinary file: a link of that name is replaced, not written through. A link on the way stops forge."""
+    try:
+        fd, name = _repo_parent(root, rel, make=True); tmp = f".forge-{os.urandom(6).hex()}"
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=fd), "wb") as h:
+                if mode is not None: os.fchmod(h.fileno(), mode)
+                h.write(data)
+            os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            try: os.unlink(tmp, dir_fd=fd)
+            except FileNotFoundError: pass
+            os.close(fd)
+    except OSError as e:
+        die(f"forge will not write {Path(root) / rel}: {e.strerror}. Something there is a link, or not what forge expects: look at it, remove it, and run again.")
+
+def repo_unlink(root, rel):
+    """Remove the file or link root/rel; nothing reached through a link."""
+    try:
+        fd, name = _repo_parent(root, rel)
+        try: os.unlink(name, dir_fd=fd)
+        finally: os.close(fd)
+    except OSError: pass
+
+def in_checkout(c, path):
+    """(root, path below it) when path is inside a mapped repo or the worktrees, judged by its name, without following links."""
+    p = Path(os.path.abspath(os.path.expanduser(str(path))))
+    for root in [WT_ROOT] + list(repos(c).values()) + [c.get("repo")]:
+        if not root: continue
+        root = os.path.expanduser(str(root))
+        for base in (Path(os.path.abspath(root)), Path(os.path.realpath(root))):
+            if base in p.parents: return base, p.relative_to(base)
+    return None
+
+def read_doc(c, path):
+    """A document you named. Inside a checkout it is read like any file there."""
+    inside = in_checkout(c, path)
+    if not inside: return Path(os.path.expanduser(str(path))).read_text()
+    data = repo_read(*inside)
+    if data is None or len(data) > REPO_READ_LIMIT: die(f"cannot read {path} (missing, a link, or over {REPO_READ_LIMIT} bytes)")
+    return data.decode()
+
+def write_doc(c, path, text):
+    inside = in_checkout(c, path)
+    if inside: repo_write(*inside, text.encode())
+    else: Path(os.path.expanduser(str(path))).write_text(text)
+
 # ---- forge's own git, and the project instructions
 
 GIT_MARK = "FORGE_GIT_CONFIG_BASE"
@@ -541,10 +632,11 @@ def project_instructions(c, cwd, limit=INSTRUCTIONS_LIMIT):
     refs = [f"origin/{base}", base] if base else []   # origin's first: worktrees are built from it
     ref = next((x for x in refs if git("rev-parse", "--verify", "--quiet", x).returncode == 0), "HEAD")
     parts, size = [], 0
-    for line in git("ls-tree", "-r", "-z", ref).stdout.split("\0"):
-        if "\t" not in line: continue
-        info, name = line.split("\t", 1)
-        if not (name == "CLAUDE.md" or name.endswith("/CLAUDE.md") or (name.startswith(".claude/rules/") and name.endswith(".md"))): continue
+    def rule(name): return name.startswith(".claude/rules/") and name.endswith(".md")
+    found = [line.split("\t", 1) for line in git("ls-tree", "-r", "-z", ref).stdout.split("\0") if "\t" in line]
+    found = [(info, name) for info, name in found if name == "CLAUDE.md" or name.endswith("/CLAUDE.md") or rule(name)]
+    # the repo-wide file first, then the rules, then folders from the top down: what does not fit is the most local
+    for info, name in sorted(found, key=lambda f: (f[1] != "CLAUDE.md", not rule(f[1]), f[1].count("/"), f[1])):
         text = git("show", f"{ref}:{name}").stdout
         if info.startswith("120000"): text = git("show", f"{ref}:{os.path.normpath(os.path.join(os.path.dirname(name), text.strip()))}").stdout   # a link
         part = f"## {name}\n{text}"
@@ -613,7 +705,8 @@ def run_sandboxed(c, cmd, cwd, env):
         # No Gradle daemon: it would outlive this run's home.
         inside = (f"{sandbox_exports(c, h)}export HOME={shlex.quote(str(h))} TMPDIR={shlex.quote(str(h / 'tmp'))}\n"
                   f'export GRADLE_OPTS="${{GRADLE_OPTS:-}} -Dorg.gradle.daemon=false"\n{cmd}')
-        return subprocess.run(["srt", "-s", path, "-c", inside], cwd=cwd, text=True, capture_output=True, env=env), None
+        r = subprocess.run(["srt", "-s", path, "-c", inside], cwd=cwd, text=True, capture_output=True, env=env)
+        r.box = box["filesystem"]; return r, None
     finally:
         if path: Path(path).unlink(missing_ok=True)
         drop_gate_home(h)
@@ -764,14 +857,19 @@ def git_env(c):
     return env
 
 def push_branch(c, cwd, branch):
-    """git push -u origin <branch>. While forge's git runs no hooks, git-lfs's pre-push hook does not either, so forge uploads a
-    repo's large files first; if that fails, nothing is pushed. Returns the CompletedProcess that decided it."""
+    """git push -u origin <branch>. While forge's git runs no hooks, git-lfs's pre-push hook does not either, so forge uploads the
+    branch's large files first; if that fails, nothing is pushed. Without git-lfs it pushes as git would, and says so when the
+    repo mentions LFS. Returns the CompletedProcess that decided it."""
     env = git_env(c)
     if isolation(c) != "off" and c.get("git_hooks") is not True:
-        lfs = sh(["git", "grep", "-q", "-F", "filter=lfs", branch, "--", ":(glob)**/.gitattributes"], cwd=cwd, check=False)
-        if lfs.returncode == 0:
-            up = sh(["git", "lfs", "push", "origin", branch], cwd=cwd, check=False, env=env)
-            if up.returncode != 0: return up
+        if sh(["git", "lfs", "version"], cwd=cwd, check=False).returncode == 0:
+            tracked = sh(["git", "lfs", "ls-files", branch], cwd=cwd, check=False)
+            if tracked.returncode != 0 or tracked.stdout.strip():
+                up = sh(["git", "lfs", "push", "origin", branch], cwd=cwd, check=False, env=env)
+                if up.returncode != 0: return up
+        elif sh(["git", "grep", "-q", "-E", "^[^#]*filter=lfs", branch, "--", ":(glob)**/.gitattributes"], cwd=cwd, check=False).returncode == 0:
+            print(f"forge: {branch} mentions Git LFS but git-lfs is not installed, so no large files are uploaded (if it has any: "
+                  f"install git-lfs, then git lfs push origin {branch})", file=sys.stderr)
     return sh(["git", "push", "-u", "origin", branch], cwd=cwd, check=False, env=env)
 
 def check_identity(c, repo):
@@ -1191,10 +1289,12 @@ def decisions_context(c, ticket_text, rpath):
         sp = plans_dir(c) / "_discovery" / m.group(1) / "status.json"
         if sp.exists(): doc = json.loads(sp.read_text()).get("doc")
     doc = doc or c.get("decisions_doc")
-    if doc and Path(os.path.expanduser(doc)).exists():
-        parts.append(f"DECISIONS DOCUMENT ({doc}):\n" + Path(os.path.expanduser(doc)).read_text()[:60000])
-    reg = Path(rpath) / "docs" / "decisions" / "p-items.md"
-    if reg.exists(): parts.append("P-ITEM REGISTER (docs/decisions/p-items.md):\n" + reg.read_text()[:20000])
+    if doc and os.path.lexists(os.path.expanduser(doc)):
+        inside = in_checkout(c, doc)
+        text = repo_text(*inside, 60000) if inside else Path(os.path.expanduser(doc)).read_text()
+        if text is not None: parts.append(f"DECISIONS DOCUMENT ({doc}):\n{text[:60000]}")
+    reg = repo_text(rpath, "docs/decisions/p-items.md", 20000)
+    if reg is not None: parts.append("P-ITEM REGISTER (docs/decisions/p-items.md):\n" + reg)
     return "\n\n".join(parts)
 
 def techlead_answers(c, key, ticket_text, questions, rpath):
@@ -1410,7 +1510,7 @@ def cmd_discover_answer(c, project, doc_override=None):
     q = json.loads(qp.read_text())
     doc_path = Path(doc_override) if doc_override else (Path(json.loads(sp.read_text()).get("doc", "")) if sp.exists() else None)
     if not doc_path or not doc_path.exists(): die("cannot find the decisions document for this discovery; pass it: forge discover answer NAME --doc decisions/trainer.md")
-    doc = doc_path.read_text()
+    doc = read_doc(c, doc_path)
     existing = {}
     m = re.search(r"^## ANSWERS\s*$(.*)", doc, re.M | re.S)
     if m:
@@ -1439,7 +1539,7 @@ def cmd_discover_answer(c, project, doc_override=None):
     if not answers: print("nothing recorded"); return
     block = "## ANSWERS\n\nAnswered via forge discover answer; later lines override earlier ones.\n\n" + "\n".join(f"- {k}: {v}" for k, v in answers.items()) + "\n"
     doc = re.sub(r"^## ANSWERS\s*$.*", block, doc, flags=re.M | re.S) if m else doc.rstrip() + "\n\n" + block
-    doc_path.write_text(doc)
+    write_doc(c, doc_path, doc)
     unanswered = [x.get("id") for x in blocking if x.get("id") not in answers]
     print(f"wrote {len(answers)} answer(s) to {doc_path}")
     lead = ("still open: " + ", ".join(unanswered) + "  — answer or defer them, then: ") if unanswered else "all blocking questions answered — now: "
@@ -1450,7 +1550,7 @@ def cmd_discover(args):
     if args[0] == "answer":
         if len(args) < 2: die("usage: forge discover answer NAME [--doc decisions.md]")
         cmd_discover_answer(cfg(), args[1], args[args.index("--doc") + 1] if "--doc" in args else None); return
-    c = cfg(); doc_path = Path(args[0]); doc = doc_path.read_text()
+    c = cfg(); doc_path = Path(args[0]); doc = read_doc(c, doc_path)
     project = args[args.index("--project") + 1] if "--project" in args else re.sub(r"[^a-z0-9]+", "-", doc_path.stem.lower()).strip("-")
     d = disc_dir(c, project); cwd = next(iter(repos(c).values()))
     # pass 1: questions
@@ -1486,7 +1586,7 @@ def cmd_backlog_resolve(c, project, doc_override=None):
     sp = d / "status.json"
     doc_path = Path(doc_override) if doc_override else (Path(json.loads(sp.read_text()).get("doc", "")) if sp.exists() else None)
     if not doc_path or not doc_path.exists(): die("cannot find the decisions document; pass --doc decisions/trainer.md")
-    doc = doc_path.read_text()
+    doc = read_doc(c, doc_path)
     res_p = d / "resolutions.json"; res = json.loads(res_p.read_text()) if res_p.exists() else {"accepted": [], "dismissed": [], "answers": []}
     items = [("finding", f) for f in g(chal, "findings", [])] + [("question", {"question": q}) for q in g(chal, "questions_for_human", [])]
     items += [("missing", m) for m in g(chal, "missing_stories", [])]
@@ -1529,7 +1629,7 @@ def cmd_backlog_resolve(c, project, doc_override=None):
     res_p.write_text(json.dumps(res, indent=2))
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     block = f"\n\n## DECISIONS from challenger review ({stamp})\n\nThese override earlier D/P items where they conflict. DISMISSED lines are closed; do not raise them again.\n\n" + "\n".join(f"- {x}" for x in decisions) + "\n"
-    doc_path.write_text(doc.rstrip() + block)
+    write_doc(c, doc_path, doc.rstrip() + block)
     print(f"wrote {len(decisions)} decision(s) to {doc_path}\nnext: forge discover {doc_path} --project {project}   (one re-run; the challenger sees your dismissals)")
 
 def cmd_backlog(args):
@@ -1575,8 +1675,8 @@ def cmd_backlog(args):
             src = d / f"CLAUDE.{repo_name}.md"
             if src.exists() and Path(path).is_dir():
                 dst = Path(path) / "CLAUDE.md"
-                if dst.exists() and "--overwrite-claude-md" not in args: print(f"  {dst} exists; left alone (pass --overwrite-claude-md)")
-                else: dst.write_text(redact(c, src.read_text())); print(f"  wrote {dst}")
+                if os.path.lexists(dst) and "--overwrite-claude-md" not in args: print(f"  {dst} exists; left alone (pass --overwrite-claude-md)")
+                else: repo_write(path, "CLAUDE.md", redact(c, src.read_text()).encode()); print(f"  wrote {dst}")
         (d / "status.json").write_text(json.dumps({"project": project, "status": "approved", "updated": now()}))
         manual = [st["id"] for st in b["stories"] if not st.get("forgeable", True)]
         kind = tracker(c).get("kind", "none")
@@ -1903,14 +2003,29 @@ ENV_FAILURE_PATTERNS = [r"command not found", r"No such file or directory", r"Co
                         r"Cannot connect to the Docker daemon", r"docker: not found", r"Timed out waiting for the Gradle daemon",
                         r"Unable to start the daemon process", r"JAVA_HOME is", r"Unable to locate a Java Runtime", r"Received status code 5\d\d", r"Connection refused", r"Connection reset"]
 
-# The sandbox refusing a file or a host (messages from srt 0.0.83): the environment's doing, so no worker is sent to fix code.
-SANDBOX_REFUSALS = [r"(?i:\boperation not permitted\b)", r"host is not on the allow list", r"blocked by network allowlist",
-                    r"CONNECT tunnel failed, response 403", r"getaddrinfo ENOTFOUND", r"nodename nor servname provided"]
+# Only what is certainly the sandbox's refusal (messages from srt 0.0.83) is the environment's doing: its proxy turning a host
+# away, a port or socket it will not open, or "not permitted" on a path it does block. What a test can print by itself (a failed
+# DNS lookup, the bare words) stays a code failure, so the worker hears of it.
+SANDBOX_NETWORK_REFUSALS = [r"host is not on the allow list", r"blocked by network allowlist", r"CONNECT tunnel failed, response 403",
+                            r"listen EPERM", r"java\.net\.SocketException: Operation not permitted"]
+REFUSED_PATHS = [r"""(?:^|\s)([^\s:'"/]*/[^:'"]*?|\.[^\s:'"/]+)(?::| \()\s*operation not permitted""",   # tool: /path: Operation not permitted
+                 r"""operation not permitted\b[^'\n]*'([^'\n]+)'(?: -> '([^'\n]+)')?"""]                 # ...Operation not permitted: '/path'
 
-def sandbox_refused(out):
+def sandbox_blocks(path, cwd, fs):
+    """Whether a sandbox with these filesystem settings refuses reading or writing the path."""
+    p = os.path.realpath(os.path.join(str(cwd), path))
+    def within(roots): return any(p == r or p.startswith(r + os.sep) for r in roots)
+    if within(fs["denyWrite"]) or any(x.startswith(p + os.sep) for x in fs["denyWrite"]): return True   # or a folder holding one
+    return not within(fs["allowWrite"]) or (within(fs["denyRead"]) and not within(fs["allowRead"]))
+
+def sandbox_refused(out, cwd, fs):
     """npm's warnings are left out: it warns about files the sandbox kept it from unpacking and carries on."""
-    said = "\n".join(l for l in out.splitlines() if not re.match(r"\s*npm warn\b", l, re.I))
-    return any(re.search(p, said) for p in SANDBOX_REFUSALS)
+    for line in out.splitlines():
+        if re.match(r"\s*npm warn\b", line, re.I): continue
+        if any(re.search(p, line) for p in SANDBOX_NETWORK_REFUSALS): return True
+        if "operation not permitted" not in line.lower() or len(line) > 4000: continue
+        if any(x and sandbox_blocks(x, cwd, fs) for p in REFUSED_PATHS for m in re.finditer(p, line, re.I) for x in m.groups()): return True
+    return False
 
 def run_gate(cmd, cwd):
     """Run the test or lint command. Returns (status, tail): status in green|red|env."""
@@ -1925,7 +2040,7 @@ def run_gate(cmd, cwd):
     tail = "\n".join(out.strip().splitlines()[-60:])
     if r.returncode == 0: return "green", tail
     if r.returncode == 127 or any(re.search(p, out) for p in ENV_FAILURE_PATTERNS): return "env", tail
-    if isolation(c) != "off" and sandbox_refused(out): return "env", tail + "\n(forge: the sandbox refused a file or a host here; see README, Isolation)"
+    if isolation(c) != "off" and sandbox_refused(out, cwd, r.box): return "env", tail + "\n(forge: the sandbox refused a file or a host here; see README, Isolation)"
     return "red", tail
 
 def round_log(tid, **rec):
@@ -1939,14 +2054,17 @@ def task_cost(tid, role=None):
 
 SEED_FILES = ["local.properties", ".env.test", "gradle.properties.local"]   # gitignored files a build needs; copied from the main checkout
 
+SEED_LIMIT = 100_000_000   # bytes of one seeded file
+
 def seed_worktree(c, rname, rpath, wt):
     """A fresh worktree lacks the gitignored files the main checkout builds with; copy the known ones (and any forge.json repos[name].seed list)."""
     entry = (c.get("repos") or {}).get(rname) or {}
     names = SEED_FILES + (entry.get("seed", []) if isinstance(entry, dict) else [])
     for n in names:
-        src = Path(rpath) / n
-        if src.exists() and not (Path(wt) / n).exists():
-            shutil.copy2(src, Path(wt) / n); print(f"  seeded {n} into the worktree")
+        if os.path.lexists(Path(wt) / n): continue
+        data = repo_read(rpath, n, SEED_LIMIT)
+        if data is None or len(data) > SEED_LIMIT: continue
+        repo_write(wt, n, data, os.lstat(Path(rpath) / n).st_mode & 0o777); print(f"  seeded {n} into the worktree")
 
 def sdk_env(env):
     """Android SDK location for agents and gates: keep what the shell has, else Android Studio's default, else leave unset."""
@@ -1999,6 +2117,8 @@ def pid_alive(pid):
     r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
 
+SUMMARY_LIMIT = 100_000   # bytes of a worker's summary forge keeps
+
 def reap(c, tid, spec, st):
     """Worker finished (or died/timed out): capture patch, run reviewer."""
     wt = Path(st["worktree"])
@@ -2008,12 +2128,16 @@ def reap(c, tid, spec, st):
     if last: ledger_record("worker", st.get("model"), tid, last[-1])
     if sess: st = set_state(tid, st["state"], session_id=sess[-1])
     diff = sh(["git", "diff", "--", ".", ":(exclude)FORGE_SUMMARY.md"], cwd=wt).stdout
-    untracked = sh(["git", "ls-files", "--others", "--exclude-standard"], cwd=wt).stdout.split()
+    # -z: split on spaces, a file name could hand `git diff --no-index` a path outside the worktree
+    untracked = [f for f in sh(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt).stdout.split("\0") if f]
     for f in untracked:
         if f != "FORGE_SUMMARY.md":
             diff += sh(["git", "diff", "--no-index", "--", "/dev/null", f], cwd=wt, check=False).stdout
     (task_dir(tid) / "patch.diff").write_text(diff)
-    summary = (wt / "FORGE_SUMMARY.md").read_text() if (wt / "FORGE_SUMMARY.md").exists() else "(worker wrote no summary)"
+    said = repo_read(wt, "FORGE_SUMMARY.md", SUMMARY_LIMIT)
+    if said is None:
+        summary = "(FORGE_SUMMARY.md is not an ordinary file; forge did not read it)" if os.path.lexists(wt / "FORGE_SUMMARY.md") else "(worker wrote no summary)"
+    else: summary = said[:SUMMARY_LIMIT].decode(errors="replace") + ("\n(cut: too long)" if len(said) > SUMMARY_LIMIT else "")
     (task_dir(tid) / "summary.md").write_text(summary)
     rnd = {"round": st.get("rounds", 0), "red_round": st.get("red_rounds", 0), "model": st.get("model"), "worker_cost": task_cost(tid, "worker")}
     if not diff.strip():
@@ -2457,8 +2581,12 @@ def script_order_problems(orun):
     late = [i for i in setup if tests and i > tests[0]]
     return tests[0] if late else None, late
 
-def stats_from_file(path, pattern):
-    try: vals = sorted(float(m) for m in re.findall(pattern, Path(path).read_text()))
+EVIDENCE_LIMIT = 50_000_000   # bytes of one result, log or source file an owner run reads
+
+def stats_from_file(rpath, rel, pattern):
+    text = repo_text(rpath, rel, EVIDENCE_LIMIT)
+    if text is None: return None
+    try: vals = sorted(float(m) for m in re.findall(pattern, text))
     except Exception: return None
     if not vals: return {"n": 0}
     q = lambda f: vals[min(len(vals) - 1, int(round(f * (len(vals) - 1))))]
@@ -2484,7 +2612,7 @@ def locate_test_class(rpath, cls):
     simple = cls.rsplit(".", 1)[-1]
     r = subprocess.run(["grep", "-rl", "--include=*.kt", "--include=*.java", "-E", rf"\bclass {simple}\b", "."], cwd=rpath, capture_output=True, text=True)
     out = []
-    for f in r.stdout.split():
+    for f in r.stdout.splitlines():
         m = re.search(r"/src/([^/]+)/", f)
         out.append((f.lstrip("./"), m.group(1) if m else "?"))
     return out
@@ -2554,8 +2682,8 @@ def apply_owner_fixes(orun, fixes):
 
 def test_class_facts(rpath, path):
     """package, fully-qualified name, annotations on the class, from a Kotlin/Java test source."""
-    try: txt = (Path(rpath) / path).read_text()
-    except Exception: return {}
+    txt = repo_text(rpath, path, EVIDENCE_LIMIT)
+    if txt is None: return {}
     pkg = re.search(r"^\s*package\s+([\w.]+)", txt, re.M); pkg = pkg.group(1) if pkg else ""
     m = re.search(r"((?:^\s*@[\w.]+(?:\([^)]*\))?\s*\n)*)\s*(?:public\s+|internal\s+)?class\s+(\w+)", txt, re.M)
     anns = re.findall(r"@([\w.]+)", m.group(1)) if m else []
@@ -2573,7 +2701,7 @@ def build_exclusions(rpath):
     """notAnnotation set by the build script, and the Gradle property that lifts it, if any."""
     out = {}
     for b in Path(rpath).glob("*/build.gradle.kts"):
-        txt = b.read_text()
+        txt = repo_text(rpath, b.relative_to(rpath), EVIDENCE_LIMIT) or ""
         m = re.search(r'testInstrumentationRunnerArguments\["notAnnotation"\]\s*=\s*"([\w.]+)"', txt)
         if m:
             out["notAnnotation"] = m.group(1)
@@ -2650,13 +2778,16 @@ def cmd_owner(args):
         print(f"resuming from step {start}; keeping evidence of steps {sorted(per_step)}")
     else:
         shutil.rmtree(ev_dir, ignore_errors=True); ev_dir.mkdir()
+    def evidence(): return [os.path.relpath(p, rpath) for g in orun.get("evidence", []) for p in _glob.glob(str(Path(rpath) / g), recursive=True)]
     def snapshot(i):
-        files = [p for g in orun.get("evidence", []) for p in _glob.glob(str(Path(rpath) / g), recursive=True)]
-        per_step[i] = parse_junit(files)
-        d = ev_dir / f"step-{i}"; d.mkdir(exist_ok=True)
-        for p in files:
-            try: shutil.copy(p, d / Path(p).name)
-            except Exception: pass
+        """Copy this step's evidence out of the checkout, and judge the copies."""
+        d = ev_dir / f"step-{i}"; shutil.rmtree(d, ignore_errors=True); d.mkdir()
+        for n, rel in enumerate(evidence()):
+            data = repo_read(rpath, rel, EVIDENCE_LIMIT)
+            if data is None: continue
+            name = Path(rel).name
+            (d / (f"{n}-{name}" if (d / name).exists() else name)).write_bytes(data)
+        per_step[i] = parse_junit([str(x) for x in d.glob("*.xml")])
     for i, step in enumerate(orun.get("steps", []), 1):
         if i < start: continue
         if "note" in step: continue
@@ -2668,15 +2799,12 @@ def cmd_owner(args):
             if ans: observations.append((i, q, ans))
             continue
         if "stats" in step:
-            sp = step["stats"]; res = stats_from_file(Path(rpath) / sp["file"], sp["pattern"])
+            sp = step["stats"]; res = stats_from_file(rpath, sp["file"], sp["pattern"])
             stats_out.append((sp.get("name") or sp["file"], res)); print(f"[{i}] {sp.get('name') or sp['file']}: {res}"); continue
         cmd = step["run"].replace("{BASE_URL}", base_url)
         if dry: print(f"[{i}] would run: {cmd}"); continue
         if step.get("expect_tests"):
-            for g in orun.get("evidence", []):   # stale XML from a previous run must not count as this step's evidence
-                for p in _glob.glob(str(Path(rpath) / g), recursive=True):
-                    try: os.remove(p)
-                    except Exception: pass
+            for rel in evidence(): repo_unlink(rpath, rel)   # stale XML from a previous run must not count as this step's evidence
         rc, text = run_step_logged(cmd, rpath, env, log, step.get("ignore_exit", False))
         outputs.append(text)
         if step.get("expect_tests"):
@@ -2711,7 +2839,7 @@ def cmd_owner(args):
     final_ms = media_session_dump() if final_lc else ""
     if final_ms: (ev_dir / "media_session-final.txt").write_text(scrub(c, final_ms))
     app_pkg = None
-    try: app_pkg = re.search(r'applicationId\s*=\s*"([\w.]+)"', (Path(rpath) / "app" / "build.gradle.kts").read_text()).group(1)
+    try: app_pkg = re.search(r'applicationId\s*=\s*"([\w.]+)"', repo_text(rpath, "app/build.gradle.kts") or "").group(1)
     except Exception: pass
     lines = [f"# owner run {tid}", f"when: {now()}  repo: {rname}  base_url: {base_url}  result: {'PASS' if ok else 'FAIL'}", ""]
     if observations: lines += ["## what the owner observed"] + [f"- step {i}: {q[:80]} → {a}" for i, q, a in observations] + [""]
@@ -2846,14 +2974,21 @@ def restore_files(rp, rel_files):
     """Put the files back as committed; remove those that were never committed."""
     for f in rel_files:
         sh(["git", "reset", "-q", "HEAD", "--", f], cwd=rp, check=False)
-        if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: (rp / f).unlink(missing_ok=True)
+        if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: repo_unlink(rp, f)
+
+REVIEW_LIMIT = 10_000_000   # bytes of one published file
 
 def review_files(c, rp, rel_files, again, show=None):
     """Show the changed files as they will be published (hidden content made visible), and show=(title, text) beside them, and
     ask. Anything but yes, Ctrl-C included, puts the repo back as it was and stops: nothing is committed or pushed."""
     yes = False
     try:
-        for title, text in [(f, (rp / f).read_text(errors="replace")) for f in sorted(rel_files)] + ([show] if show else []):
+        files = []
+        for f in sorted(rel_files):
+            data = repo_read(rp, f, REVIEW_LIMIT)
+            if data is None or len(data) > REVIEW_LIMIT: die(f"not merged: forge cannot show you all of {f}, so it publishes nothing. {again}")
+            files.append((f, data.decode(errors="replace")))
+        for title, text in files + ([show] if show else []):
             print(f"\n----- {title} -----\n{reveal(text)}")
             if hidden_parts(text): print(f"!! {title} holds hidden content, marked above as <U+...>, [HTML COMMENT: ...] or [HIDDEN MARKDOWN: ...]")
         yes = input(f"\nmerge these {len(rel_files)} file(s) into {c['base_branch']}? [y/N] ").strip().lower() in ("y", "yes")
@@ -2929,18 +3064,18 @@ def _write_audit(c, key, rpath, **review):
     rel_dir = Path("docs") / "forge" / str(key); out = Path(rpath) / rel_dir
     if (out / "audit.md").exists() and not sh(["git", "status", "--porcelain", str(rel_dir)], cwd=rpath, check=False).stdout.strip():
         print(f"audit already committed at {rel_dir}"); return None
-    out.mkdir(parents=True, exist_ok=True)
     audit_md = render_audit(c, key)
-    (out / "audit.md").write_text(plain_links(audit_md))
-    try: (out / "plan.json").write_text(plan_for_repo(c, key))
-    except Exception: pass
+    repo_write(rpath, rel_dir / "audit.md", plain_links(audit_md).encode())
+    try: plan = plan_for_repo(c, key)
+    except Exception: plan = None
+    if plan is not None: repo_write(rpath, rel_dir / "plan.json", plan.encode())
     for t, s, st in all_tasks():
         if s.get("jira") == key and (task_dir(t) / "owner-run.md").exists():
-            (out / f"owner-run-{t.split('--', 1)[-1]}.md").write_text(publishable(c, (task_dir(t) / "owner-run.md").read_text()))
+            repo_write(rpath, rel_dir / f"owner-run-{t.split('--', 1)[-1]}.md", publishable(c, (task_dir(t) / "owner-run.md").read_text()).encode())
     tut = str((out / "tutorial.md").relative_to(rpath))   # a leftover from an earlier, unpublished run must not ship:
-    if sh(["git", "checkout", "-q", "HEAD", "--", tut], cwd=rpath, check=False).returncode != 0: (out / "tutorial.md").unlink(missing_ok=True)
+    if sh(["git", "checkout", "-q", "HEAD", "--", tut], cwd=rpath, check=False).returncode != 0: repo_unlink(rpath, tut)
     if c.get("tutorial", True): write_tutorial(c, key, rpath, audit_md)
-    files = [str(p.relative_to(rpath)) for p in out.rglob("*") if p.is_file()]
+    files = [str(p.relative_to(rpath)) for p in out.rglob("*") if p.is_file() and not p.is_symlink()]
     pre = commit_prefix(c, key, rpath)
     return publish_files(c, rpath, key, f"forge/{key}-audit", files, f"{pre} audit: what forge did on this ticket", f"Audit log rendered by forge at ticket close: refinement, plan, every subtask's rounds, verdicts, rejects, PRs and owner runs. docs/{rel_dir.relative_to('docs')}/audit.md is the human-readable part" + ("; tutorial.md explains the ticket in plain words." if (out / "tutorial.md").exists() else "."), **review)
 
@@ -2986,8 +3121,7 @@ def write_tutorial(c, key, rpath, audit_md):
     log.write_text(f"tutorial for {key} ({model}): {why or 'ok'}\n{raw}")
     if why:
         print(f"  tutorial skipped ({why}); see {log}", flush=True); return None
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(publishable(c, text) + "\n")
+    repo_write(rpath, dest.relative_to(rpath), (publishable(c, text) + "\n").encode())
     return dest
 
 def cmd_tutorial(args):
@@ -3000,8 +3134,8 @@ def cmd_tutorial(args):
     cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
     if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
     sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))
-    audit = Path(rpath) / "docs" / "forge" / str(key) / "audit.md"
-    dest = write_tutorial(c, key, rpath, audit.read_text() if audit.exists() else render_audit(c, key))
+    audit = repo_text(rpath, Path("docs") / "forge" / str(key) / "audit.md")
+    dest = write_tutorial(c, key, rpath, render_audit(c, key) if audit is None else audit)
     if not dest: die(f"no tutorial for {key}; the reason is in the newest logs/tutorial-{key}-*.log")
     pre = commit_prefix(c, key, rpath)
     url = publish_files(c, rpath, key, f"forge/{key}-tutorial", [str(dest.relative_to(rpath))], f"{pre} tutorial: this ticket in plain words", "Plain-language tutorial regenerated by forge tutorial from the audit, the plan and the merged diffs.")
@@ -3129,7 +3263,8 @@ def cmd_review(args):
         ed = cfg().get("editor", "code")
         if shutil.which(ed.split()[0]):
             # worktree has uncommitted changes only, so the editor's Source Control view IS the review diff
-            subprocess.Popen(shlex.split(ed) + ["-n", st["worktree"], str(task_dir(tid) / "summary.md"), str(task_dir(tid) / "review.json")])
+            subprocess.Popen(shlex.split(ed) + ["-n", st["worktree"], str(task_dir(tid) / "summary.md"), str(task_dir(tid) / "review.json")],
+                             env=without_git_hardening(dict(os.environ)))   # your editor: your git, hooks and all
             print(f"opened in {ed}: worktree (see Source Control for the diff), summary, review")
         else: print(f"editor '{ed}' not on PATH; set \"editor\" in forge.json")
     if "--no-prompt" in args or not sys.stdin.isatty():
