@@ -34,7 +34,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import difflib, errno, json, os, random, re, shlex, shutil, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
+import contextlib, difflib, errno, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -601,9 +601,11 @@ GIT_MARK = "FORGE_GIT_CONFIG_BASE"
 
 def harden_git(c):
     """While isolation is on, forge's own git (unsandboxed) runs no repository hooks and no fsmonitor command: a hook may run
-    files that sandboxed code can write (.husky, a pre-commit config). forge.json "git_hooks": true keeps your hooks."""
+    files that sandboxed code can write (.husky, a pre-commit config). forge.json "git_hooks": true keeps your hooks.
+    Nor does it enter a repository inside a checkout (see nested_repos)."""
     if isolation(c) == "off" or GIT_MARK in os.environ: return
-    pairs = [("core.fsmonitor", "false")] + ([] if c.get("git_hooks") is True else [("core.hooksPath", os.devnull)])
+    # diff.ignoreSubmodules: git status and diff do not enter a nested repository, whose own config could name a filter to run
+    pairs = [("core.fsmonitor", "false"), ("diff.ignoreSubmodules", "all")] + ([] if c.get("git_hooks") is True else [("core.hooksPath", os.devnull)])
     base = int(os.environ.get("GIT_CONFIG_COUNT") or 0); os.environ[GIT_MARK] = str(base)
     for i, (k, v) in enumerate(pairs, base): os.environ[f"GIT_CONFIG_KEY_{i}"] = k; os.environ[f"GIT_CONFIG_VALUE_{i}"] = v
     os.environ["GIT_CONFIG_COUNT"] = str(base + len(pairs))
@@ -685,6 +687,14 @@ def srt_problem(settings=None, env=None):
     r = subprocess.run(["srt", "-s", str(settings), "-c", "true"], text=True, capture_output=True, env=env)
     return None if r.returncode == 0 else f"srt could not start the sandbox: {(r.stderr or r.stdout).strip()[-400:]}"
 
+def run_srt(cmd, **kw):
+    """Run srt in its own session, so that what a run leaves behind (a server, a daemon) is stopped when the run is over."""
+    p = subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **kw)
+    try: out, err = p.communicate()
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(p.pid, signal.SIGKILL)
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
 def run_sandboxed(c, cmd, cwd, env):
     """Run a shell command under srt. Returns (CompletedProcess, None), or (None, why) when it could not be sandboxed, in which
     case nothing ran."""
@@ -705,7 +715,7 @@ def run_sandboxed(c, cmd, cwd, env):
         # No Gradle daemon: it would outlive this run's home.
         inside = (f"{sandbox_exports(c, h)}export HOME={shlex.quote(str(h))} TMPDIR={shlex.quote(str(h / 'tmp'))}\n"
                   f'export GRADLE_OPTS="${{GRADLE_OPTS:-}} -Dorg.gradle.daemon=false"\n{cmd}')
-        r = subprocess.run(["srt", "-s", path, "-c", inside], cwd=cwd, text=True, capture_output=True, env=env)
+        r = run_srt(["srt", "-s", path, "-c", inside], cwd=cwd, env=env)
         r.box = box["filesystem"]; return r, None
     finally:
         if path: Path(path).unlink(missing_ok=True)
@@ -974,6 +984,19 @@ def ticket_close(c, key, superseded_by=None, reason=""):
                 else: (task_dir(t) / "state.json").write_text(text)
         raise
 
+def close_gate(c, rname, rpath, test_cmd):
+    """The test run at ticket close, in a throwaway checkout of the base branch. Tests may write to their folder, and a folder
+    that is your own checkout would keep what they leave (ignored files, a node_modules) for your next build to run, unsandboxed."""
+    wt = WT_ROOT / f"close-{os.getpid()}-{os.urandom(4).hex()}"
+    sh(["git", "worktree", "add", "--detach", str(wt), c["base_branch"]], cwd=rpath)
+    try:
+        seed_worktree(c, rname, rpath, wt)
+        return run_gate(test_cmd, wt)
+    finally:
+        sh(["git", "worktree", "remove", "--force", str(wt)], cwd=rpath, check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+        sh(["git", "worktree", "prune"], cwd=rpath, check=False)
+
 def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     if superseded_by:
         for t, s, st in tasks:
@@ -995,7 +1018,7 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
     sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))
     print(f"running {test_cmd} on {rname} {c['base_branch']}…", flush=True)
-    status, tail = run_gate(test_cmd, rpath)
+    status, tail = close_gate(c, rname, rpath, test_cmd)
     if status != "green": print(tail[-2000:]); die(f"{c['base_branch']} is {status}; not closing {key}")
     prs = [st.get("pr_url") for t, s, st in tasks if st.get("pr_url")]
     wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
@@ -2119,6 +2142,30 @@ def pid_alive(pid):
 
 SUMMARY_LIMIT = 100_000   # bytes of a worker's summary forge keeps
 
+def review_diff(args, wt):
+    """git diff for the reviewer and for you. --text: a `* -diff` line in .gitattributes would otherwise turn every file into
+    "Binary files differ"; no textconv or external driver, so what is shown is what is in the file."""
+    return subprocess.run(["git", "diff", "--text", "--no-textconv", "--no-ext-diff"] + args, cwd=wt, capture_output=True,
+                          encoding="utf-8", errors="replace")
+
+def nested_repos(wt):
+    """Folders in a worktree that hold a repository of their own and are not ignored. Sandboxed code can make one: a new
+    folder with a .git inside it. Its own config can name a command that any git entering it runs, as you, and the diff
+    cannot show it. forge commits none and runs nothing in a worktree that has one."""
+    r = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt, capture_output=True)
+    return [os.fsdecode(p).rstrip("/") for p in r.stdout.split(b"\0") if p.endswith(b"/")]
+
+def nested_refusal(wt):
+    names = nested_repos(wt)
+    return f"the worktree holds a repository of its own ({', '.join(names[:5])}); forge will not diff, test or commit it. Remove it, then reject the task with a reason" if names else None
+
+def refuse_nested(tid, wt):
+    """Stop a task whose worktree holds a nested repository. True if stopped."""
+    why = nested_refusal(wt)
+    if not why: return False
+    round_log(tid, round=(load(tid, "state.json") or {}).get("rounds", 0), outcome="nested_repo", why=why[:200])
+    set_state(tid, "failed", reason=why[:300]); print(f"✗ {tid}: {why}"); return True
+
 def reap(c, tid, spec, st):
     """Worker finished (or died/timed out): capture patch, run reviewer."""
     wt = Path(st["worktree"])
@@ -2127,12 +2174,15 @@ def reap(c, tid, spec, st):
     last = [l for l in log.splitlines() if l.startswith("{") and '"total_cost_usd"' in l]
     if last: ledger_record("worker", st.get("model"), tid, last[-1])
     if sess: st = set_state(tid, st["state"], session_id=sess[-1])
-    diff = sh(["git", "diff", "--", ".", ":(exclude)FORGE_SUMMARY.md"], cwd=wt).stdout
+    if refuse_nested(tid, wt): return
+    diff = review_diff(["--", ".", ":(exclude)FORGE_SUMMARY.md"], wt).stdout
     # -z: split on spaces, a file name could hand `git diff --no-index` a path outside the worktree
     untracked = [f for f in sh(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt).stdout.split("\0") if f]
     for f in untracked:
         if f != "FORGE_SUMMARY.md":
-            diff += sh(["git", "diff", "--no-index", "--", "/dev/null", f], cwd=wt, check=False).stdout
+            r = review_diff(["--no-index", "--", "/dev/null", f], wt)
+            diff += r.stdout
+            if r.returncode not in (0, 1) or r.stderr.strip(): diff += f"\n(forge could not show {f!r}: {r.stderr.strip()[:300] or 'git failed'})\n"
     (task_dir(tid) / "patch.diff").write_text(diff)
     said = repo_read(wt, "FORGE_SUMMARY.md", SUMMARY_LIMIT)
     if said is None:
@@ -2170,6 +2220,7 @@ def reap(c, tid, spec, st):
             set_state(tid, "needs_human", red_rounds=red, reason="tests_red"); print(f"● {tid}: still red after {red-1} red rounds; waiting for you"); return
         (task_dir(tid) / "feedback.md").write_text(f"Tests are RED. Fix the failure; do not weaken or delete tests. Same model, same session.\n\n{tail}")
         set_state(tid, "queued", red_rounds=red); print(f"↺ {tid}: tests red, back to {st.get('model')} (red round {red}, no escalation)"); return
+    if refuse_nested(tid, wt): return   # the test run could have planted one after the first look
     rmodel, forced_high = reviewer_model(c, st.get("model"))
     set_state(tid, "reviewing"); print(f"⋯ {tid}: gate green, tech-lead review by {rmodel}" + (" (opus work: human review forced)" if forced_high else ""))
     cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed_for_reviewer(c, test_cmd, lint_cmd), 25, rmodel, cwd=str(wt))
@@ -3312,6 +3363,8 @@ def cmd_approve(args):
         print(f"{tid} marked done by owner (no forge commit; your own PR carries it)"); return
     if st["state"] not in HUMAN_STATES | {"reviewing"}: die(f"{tid} is {st['state']}, not awaiting approval")
     wt = Path(st["worktree"])
+    why = nested_refusal(wt)   # the test run and the reviewer wrote in this worktree after the diff was taken
+    if why: die(f"{tid}: {why}")
     goal = spec["goal"].strip()
     if "-m" in args: subject, body_txt = args[args.index("-m") + 1], goal
     else:

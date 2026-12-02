@@ -331,13 +331,15 @@ class UnsandboxedProcessTest(SandboxCase):
 
     @HAVE_SRT
     def test_srt_itself_is_started_with_your_home(self):
-        real, seen = subprocess.run, []
+        real, real_srt, seen = subprocess.run, self.forge.run_srt, []
 
         def spy(cmd, *a, **k):
             if isinstance(cmd, list) and cmd[0] == "srt": seen.append(k.get("env") or {})
             return real(cmd, *a, **k)
 
-        with mock.patch.object(self.forge.subprocess, "run", spy):
+        def spy_srt(cmd, **k): seen.append(k.get("env") or {}); return real_srt(cmd, **k)
+
+        with mock.patch.object(self.forge.subprocess, "run", spy), mock.patch.object(self.forge, "run_srt", spy_srt):
             self.gate("true")
         self.assertTrue(seen)
         for env in seen:

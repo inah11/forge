@@ -44,7 +44,8 @@ class GateHomeTest(SandboxCase):
                 seen.append((cmd[-1], settings, {rel: (home / rel).exists() for rel in PLANTS}, home))
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch.object(self.forge.shutil, "which", lambda *a, **k: "/usr/bin/srt"), mock.patch.object(self.forge.subprocess, "run", fake):
+        with mock.patch.object(self.forge.shutil, "which", lambda *a, **k: "/usr/bin/srt"), mock.patch.object(self.forge.subprocess, "run", fake), \
+                mock.patch.object(self.forge, "run_srt", fake):
             for c in cmds: self.gate(c)
         return seen
 
