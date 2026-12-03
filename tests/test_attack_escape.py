@@ -173,9 +173,9 @@ class ProjectInstructionsTest(SandboxCase):
         subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-am", "latin"], cwd=self.repo, check=True)
         self.assertIn("ROOT-RULE", self.prompt(self.repo))
 
-    def test_off_leaves_loading_to_claude_code(self):
-        self.c["isolation"] = "off"
-        self.assertNotIn("ROOT-RULE", self.prompt(self.repo))
+    def test_off_passes_them_too(self):
+        self.c["isolation"] = "off"   # repo settings are not loaded in either mode, so Claude Code skips CLAUDE.md in both
+        self.assertIn("ROOT-RULE", self.prompt(self.repo))
 
 
 class ConfigShapeTest(SandboxCase):
