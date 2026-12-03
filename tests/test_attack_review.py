@@ -7,6 +7,7 @@ import contextlib
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -153,6 +154,158 @@ class CloseGateTest(ReviewCase):
             self.forge.close_gate(self.c, "app", str(self.repo), "true")
         self.assertFalse(seen[0].exists())
         self.assertNotIn(str(seen[0]), git(self.repo, "worktree", "list"))
+
+
+class RefusedRoundTest(ReviewCase):
+    """A round forge refuses was never reviewed: nothing from an earlier round may be shown for it or approved as it."""
+
+    def earlier_round(self):
+        d = self.forge.task_dir(self.tid)
+        (d / "summary.md").write_text("OLD-SUMMARY"); (d / "patch.diff").write_text("+OLD-DIFF\n")
+        self.forge.save(self.tid, "review.json", {"verdict": "APPROVE", "risk": "low", "summary_for_human": "OLD-VERDICT", "findings": []})
+
+    def review(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.forge.cmd_review([self.tid, "--no-prompt", "--diff", *args])
+        return out.getvalue()
+
+    def refuses_to_approve(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+            self.forge.cmd_approve([self.tid, "-m", "m"])
+        return err.getvalue()
+
+    def test_review_shows_the_reason_not_the_earlier_round(self):
+        self.earlier_round(); plant_nested_repo(self.worktree, self.marker); self.reap()
+        out = self.review()
+        for old in ("OLD-SUMMARY", "OLD-DIFF", "OLD-VERDICT", "APPROVE"): self.assertNotIn(old, out)
+        self.assertIn("evil", out)
+
+    def test_a_refused_first_round_can_still_be_reviewed(self):
+        plant_nested_repo(self.worktree, self.marker); self.reap()
+        self.assertIn("evil", self.review())
+
+    def test_removing_the_folder_does_not_make_the_unseen_round_approvable(self):
+        self.earlier_round(); (self.worktree / "unseen.py").write_text("print('never shown')\n")
+        plant_nested_repo(self.worktree, self.marker); self.reap()
+        shutil.rmtree(self.worktree / "evil")
+        self.assertIn("reject", self.refuses_to_approve())
+        self.assertEqual(git(self.worktree, "diff", "--cached", "--name-only"), "", "approve staged it")
+
+    def test_a_repo_the_test_run_plants_leaves_the_round_unapprovable_too(self):
+        def gate(cmd, cwd): plant_nested_repo(self.worktree, self.marker); return "green", ""
+        (self.worktree / "new.py").write_text("print(1)\n"); self.earlier_round()
+        self.reap(gate)
+        self.assertNotIn("OLD-VERDICT", self.review())
+        shutil.rmtree(self.worktree / "evil")
+        self.refuses_to_approve()
+
+    def test_a_later_round_that_runs_clears_it(self):
+        plant_nested_repo(self.worktree, self.marker); self.reap()
+        shutil.rmtree(self.worktree / "evil"); (self.worktree / "new.py").write_text("print(1)\n")
+        self.reap()
+        self.assertFalse(self.state().get("unseen"))
+        self.assertIn("print(1)", self.patch())
+
+
+class TerminalTest(ReviewCase):
+    """A worker's text printed to your terminal: control codes could erase or conceal the lines you are reviewing."""
+    HIDE = "\x1b[2K\x1b[1A\x1b[8m"
+
+    def setUp(self):
+        super().setUp()
+        d = self.forge.task_dir(self.tid)
+        (d / "patch.diff").write_text(f"+evil(){self.HIDE}\n+plain line ✓\n"); (d / "summary.md").write_text(f"did it{self.HIDE}")
+        self.forge.save(self.tid, "review.json", {"verdict": "APPROVE", "risk": "low", "summary_for_human": f"ok{self.HIDE}",
+                                                  "findings": [{"severity": "low", "file": f"a{self.HIDE}", "line": 1, "issue": f"i{self.HIDE}"}]})
+        self.forge.set_state(self.tid, "needs_human")
+
+    def check(self, out):
+        self.assertNotIn("\x1b", out)
+        self.assertIn("evil()<U+001B>", out); self.assertIn("+plain line ✓", out)
+
+    def test_review_with_diff_shows_control_codes(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.forge.cmd_review([self.tid, "--no-prompt", "-d"])
+        self.check(out.getvalue())
+
+    def test_the_d_key_shows_control_codes(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch("builtins.input", mock.Mock(side_effect=["d", "q"])):
+            self.forge.review_prompt(self.tid, self.forge.task_dir(self.tid) / "patch.diff", [])
+        self.check(out.getvalue())
+
+
+RUNNER = """
+import signal, sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+loader = SourceFileLoader("forge_cli", sys.argv[1]); f = module_from_spec(spec_from_loader("forge_cli", loader)); loader.exec_module(f)
+if sys.argv[3] == "nohup": signal.signal(signal.SIGHUP, signal.SIG_IGN)
+try: f.run_srt(["/bin/sh", "-c", "sleep 20 >/dev/null 2>&1 & echo $! > " + sys.argv[2] + "; wait"])
+finally: open(sys.argv[2] + ".cleaned", "w").write("yes")
+"""
+
+
+class StopForgeTest(ReviewCase):
+    """The run has its own session, so closing the terminal or `kill` reaches forge only: forge must stop the run itself."""
+
+    def start(self, mode="plain"):
+        forge = Path(__file__).resolve().parent.parent / "bin" / "forge"
+        pidfile = self.tmp / "pid"
+        p = subprocess.Popen([sys.executable, "-c", RUNNER, str(forge), str(pidfile), mode], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait); self.addCleanup(p.kill)
+        for _ in range(100):
+            if pidfile.exists() and pidfile.read_text().strip(): break
+            time.sleep(0.1)
+        child = int(pidfile.read_text())
+
+        def stop_child():
+            with contextlib.suppress(ProcessLookupError): os.kill(child, signal.SIGKILL)
+        self.addCleanup(stop_child)
+        return p, child, pidfile
+
+    def gone(self, pid):
+        for _ in range(30):
+            try: os.kill(pid, 0)
+            except ProcessLookupError: return True
+            time.sleep(0.1)
+        return False
+
+    def test_kill_and_a_closed_terminal_stop_the_run_and_forge_cleans_up(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal.Signals(sig).name):
+                (self.tmp / "pid").unlink(missing_ok=True); (self.tmp / "pid.cleaned").unlink(missing_ok=True)
+                p, child, pidfile = self.start()
+                p.send_signal(sig); p.wait(timeout=10)
+                self.assertTrue(self.gone(child), "the run kept going after forge was stopped")
+                self.assertTrue(Path(str(pidfile) + ".cleaned").exists(), "forge's own cleanup did not run")
+
+    def test_nohup_still_ignores_a_closed_terminal(self):
+        p, child, _ = self.start("nohup")
+        p.send_signal(signal.SIGHUP); time.sleep(0.5)
+        self.assertIsNone(p.poll()); self.assertFalse(self.gone(child))
+
+
+class GitFailureTest(ReviewCase):
+    """If git cannot answer, forge must stop, not read that as "nothing there"."""
+
+    def break_git(self):
+        (self.worktree / ".git").write_text("gitdir: /nowhere\n")
+
+    def test_the_nested_repo_check_does_not_pass_when_git_fails(self):
+        self.break_git()
+        with self.assertRaises(RuntimeError): self.forge.nested_repos(self.worktree)
+
+    def test_a_failing_diff_is_not_reported_as_no_changes(self):
+        real = subprocess.run   # only git's diff of tracked files fails; everything else answers
+
+        def run(cmd, *a, **k):
+            if isinstance(cmd, list) and cmd[:2] == ["git", "diff"] and "--no-index" not in cmd:
+                return subprocess.CompletedProcess(cmd, 128, "", "fatal: index file corrupt")
+            return real(cmd, *a, **k)
+
+        with mock.patch.object(self.forge.subprocess, "run", run), self.assertRaisesRegex(RuntimeError, "index file corrupt"):
+            self.reap()
 
 
 @unittest.skipUnless(shutil.which("srt"), "srt (the sandbox runtime) is not installed")

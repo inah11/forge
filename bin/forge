@@ -687,12 +687,27 @@ def srt_problem(settings=None, env=None):
     r = subprocess.run(["srt", "-s", str(settings), "-c", "true"], text=True, capture_output=True, env=env)
     return None if r.returncode == 0 else f"srt could not start the sandbox: {(r.stderr or r.stdout).strip()[-400:]}"
 
+@contextlib.contextmanager
+def stoppable():
+    """While open, `kill` and a closed terminal (SIGTERM, SIGHUP) raise SystemExit, so that cleanup runs. A signal you have
+    set to be ignored (nohup) stays ignored."""
+    def stop(num, frame): sys.exit(128 + num)
+    old = {}
+    with contextlib.suppress(ValueError):   # signals can only be set from the main thread
+        for num in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(num) == signal.SIG_DFL: old[num] = signal.signal(num, stop)
+    try: yield
+    finally:
+        for num, was in old.items(): signal.signal(num, was)
+
 def run_srt(cmd, **kw):
     """Run srt in its own session, so that what a run leaves behind (a server, a daemon) is stopped when the run is over."""
-    p = subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **kw)
-    try: out, err = p.communicate()
-    finally:
-        with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(p.pid, signal.SIGKILL)
+    with stoppable():   # a run in its own session no longer gets the terminal's signals: forge has to stop it
+        p = subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **kw)
+        try: out, err = p.communicate()
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
     return subprocess.CompletedProcess(p.args, p.returncode, out, err)
 
 def run_sandboxed(c, cmd, cwd, env):
@@ -2145,26 +2160,34 @@ SUMMARY_LIMIT = 100_000   # bytes of a worker's summary forge keeps
 def review_diff(args, wt):
     """git diff for the reviewer and for you. --text: a `* -diff` line in .gitattributes would otherwise turn every file into
     "Binary files differ"; no textconv or external driver, so what is shown is what is in the file."""
-    return subprocess.run(["git", "diff", "--text", "--no-textconv", "--no-ext-diff"] + args, cwd=wt, capture_output=True,
-                          encoding="utf-8", errors="replace")
+    r = subprocess.run(["git", "diff", "--text", "--no-textconv", "--no-ext-diff"] + args, cwd=wt, capture_output=True,
+                       encoding="utf-8", errors="replace")
+    # --no-index answers 1 for "they differ", and the caller names a file it cannot show
+    if r.returncode != 0 and "--no-index" not in args: raise RuntimeError(f"git diff failed in {wt}: {r.stderr.strip()[:800]}")
+    return r
 
 def nested_repos(wt):
     """Folders in a worktree that hold a repository of their own and are not ignored. Sandboxed code can make one: a new
     folder with a .git inside it. Its own config can name a command that any git entering it runs, as you, and the diff
     cannot show it. forge commits none and runs nothing in a worktree that has one."""
     r = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt, capture_output=True)
+    if r.returncode != 0: raise RuntimeError(f"cannot check {wt} for a repository inside it: {r.stderr.decode(errors='replace').strip()[:800]}")
     return [os.fsdecode(p).rstrip("/") for p in r.stdout.split(b"\0") if p.endswith(b"/")]
 
 def nested_refusal(wt):
     names = nested_repos(wt)
-    return f"the worktree holds a repository of its own ({', '.join(names[:5])}); forge will not diff, test or commit it. Remove it, then reject the task with a reason" if names else None
+    return f"the worktree holds a repository of its own ({reveal_chars(', '.join(names[:5]))}); forge will not diff, test or commit it. Remove it, then reject the task with a reason" if names else None
 
 def refuse_nested(tid, wt):
-    """Stop a task whose worktree holds a nested repository. True if stopped."""
+    """Stop a task whose worktree holds a nested repository. True if stopped. Nobody has reviewed this round, so what an
+    earlier one left (diff, summary, verdict) is replaced, and `forge approve` waits for a round that runs."""
     why = nested_refusal(wt)
     if not why: return False
+    note = f"(forge did not review this round: {why})\n"
+    for name in ("patch.diff", "summary.md"): (task_dir(tid) / name).write_text(note)
+    save(tid, "review.json", {"verdict": "NOT_REVIEWED", "risk": "high", "summary_for_human": why, "findings": []})
     round_log(tid, round=(load(tid, "state.json") or {}).get("rounds", 0), outcome="nested_repo", why=why[:200])
-    set_state(tid, "failed", reason=why[:300]); print(f"✗ {tid}: {why}"); return True
+    set_state(tid, "failed", reason=why[:300], unseen=True, last_verdict=None); print(f"✗ {tid}: {why}"); return True
 
 def reap(c, tid, spec, st):
     """Worker finished (or died/timed out): capture patch, run reviewer."""
@@ -2189,6 +2212,8 @@ def reap(c, tid, spec, st):
         summary = "(FORGE_SUMMARY.md is not an ordinary file; forge did not read it)" if os.path.lexists(wt / "FORGE_SUMMARY.md") else "(worker wrote no summary)"
     else: summary = said[:SUMMARY_LIMIT].decode(errors="replace") + ("\n(cut: too long)" if len(said) > SUMMARY_LIMIT else "")
     (task_dir(tid) / "summary.md").write_text(summary)
+    if (load(tid, "state.json") or {}).get("unseen"):   # this round has its own diff and summary again
+        (task_dir(tid) / "review.json").unlink(missing_ok=True); st = set_state(tid, st["state"], unseen=False)
     rnd = {"round": st.get("rounds", 0), "red_round": st.get("red_rounds", 0), "model": st.get("model"), "worker_cost": task_cost(tid, "worker")}
     if not diff.strip():
         kind, detail = no_changes_reason(tid, summary)
@@ -3300,14 +3325,16 @@ def cmd_review(args):
     if not tid: print("nothing waiting for you"); return
     spec = load(tid, "spec.json"); rv = load(tid, "review.json") or {}; st = load(tid, "state.json")
     if not spec or not st: die(f"no task {tid} (forge status lists them)")
-    print(f"=== {tid}  [{st['state']}]  branch {st.get('branch')}  risk {rv.get('risk')}  verdict {rv.get('verdict')}")
-    print(f"GOAL: {spec['goal']}\n")
-    print("REVIEWER:\n  " + (rv.get("summary_for_human") or "").replace("\n", "\n  "))
-    for f in rv.get("findings", []): print(f"  - [{f['severity']}] {f.get('file')}:{f.get('line')} {f['issue']}")
-    print("\nWORKER SUMMARY:\n" + (task_dir(tid) / "summary.md").read_text())
+    # reveal_chars: agents wrote what follows, and a terminal control code could erase or conceal the lines you review
+    show = lambda text: print(reveal_chars(text))
+    show(f"=== {tid}  [{st['state']}]  branch {st.get('branch')}  risk {rv.get('risk')}  verdict {rv.get('verdict')}")
+    show(f"GOAL: {spec['goal']}\n")
+    show("REVIEWER:\n  " + (rv.get("summary_for_human") or "").replace("\n", "\n  "))
+    for f in rv.get("findings", []): show(f"  - [{f['severity']}] {f.get('file')}:{f.get('line')} {f['issue']}")
+    show("\nWORKER SUMMARY:\n" + (task_dir(tid) / "summary.md").read_text())
     p = task_dir(tid) / "patch.diff"
     print(f"\nDIFF: {p}  ({sum(1 for l in p.read_text().splitlines() if l.startswith(('+','-')))} +/- lines)")
-    if "--diff" in args or "-d" in args: print(p.read_text())
+    if "--diff" in args or "-d" in args: show(p.read_text())
     if st["state"] in HUMAN_STATES and not st.get("review_started"):
         set_state(tid, st["state"], review_started=now())
     if "--open" in args or "-o" in args:
@@ -3328,7 +3355,7 @@ def review_prompt(tid, patch, args):
     while True:
         a = input(f"\n[{tid}]  m merge (approve, PR, squash-merge)  |  p approve + PR  |  c approve, commit only  |  r reject  |  d diff  |  n next waiting  |  q quit  > ").strip().lower()
         if a in ("q", ""): return
-        if a == "d": print(patch.read_text()); continue
+        if a == "d": print(reveal_chars(patch.read_text())); continue
         if a == "n":
             nxt = pick_next()
             if not nxt or nxt == tid: print("nothing else waiting"); continue
@@ -3363,6 +3390,8 @@ def cmd_approve(args):
         print(f"{tid} marked done by owner (no forge commit; your own PR carries it)"); return
     if st["state"] not in HUMAN_STATES | {"reviewing"}: die(f"{tid} is {st['state']}, not awaiting approval")
     wt = Path(st["worktree"])
+    if st.get("unseen"):
+        die(f'{tid}: nobody has reviewed this round ({st.get("reason")}). Run it again: forge reject {tid} --tag defect "..."')
     why = nested_refusal(wt)   # the test run and the reviewer wrote in this worktree after the diff was taken
     if why: die(f"{tid}: {why}")
     goal = spec["goal"].strip()
