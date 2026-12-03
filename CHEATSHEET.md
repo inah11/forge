@@ -105,6 +105,8 @@ Notional API-equivalent spend per role and the outcomes table (false accepts, re
 
 ## Secrets and safety
 
+Agents and the test gate run sandboxed (default): no home folder, no network beyond `sandbox.domains` in forge.json. forge's own commits skip your git hooks unless `"git_hooks": true`. A gate that says `env ... nothing ran` is the sandbox failing to start; `forge doctor sandbox` says why. A test failing with `Operation not permitted` on a blocked path, or `host is not on the allow list`, is reported as `env` and needs an entry in `sandbox` (see README, Isolation), not `"isolation": "off"`. Every gate run starts with an empty home, so it downloads dependencies again. A task that is `failed` with "a repository of its own": delete that folder in the worktree, then `forge reject`. `ticket close` tests a throwaway checkout, not your own.
+
 Workers, tech lead and the test gate get no `*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD` variables. Paid-vendor live tests are owner steps; run them yourself with the key set via `read -s`. The guard hook blocks every git write by an agent. The dedicatee's name is redacted on every tracker surface.
 
 ## Recovery

@@ -19,6 +19,18 @@
   "require_refine": true,
   "plans_dir": "~/.forge/plans/my-project",
   "claude_home": "",
+  "isolation": "sandbox",
+  "git_hooks": false,
+  "sandbox": {
+    "_help": "README, Isolation. Agents and tests see no home folder and no network beyond these.",
+    "domains": ["services.gradle.org", "plugins.gradle.org", "plugins-artifacts.gradle.org", "repo.maven.apache.org", "repo1.maven.org", "dl.google.com", "maven.google.com"],
+    "local_network": true,
+    "allow_read": ["~/.gradle/jdks", "~/Library/Android/sdk"],
+    "deny_read": [],
+    "env": {},
+    "copy": {"~/.gradle/wrapper/dists": "gradle/wrapper/dists"},
+    "files": {}
+  },
   "audit": true,
   "tutorial": true,
   "log_tag": "myapp",

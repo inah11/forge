@@ -34,7 +34,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import difflib, json, os, random, re, shlex, shutil, subprocess, sys, time, unicodedata, urllib.request
+import contextlib, difflib, errno, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,6 +80,7 @@ def cfg():
     if not (c.get("repo") and Path(os.path.expanduser(c["repo"])).is_dir()):
         die(f"forge.json: repo '{c.get('repo', '')}' is not a directory (set repo, or repos)")
     c["repo"] = os.path.expanduser(c["repo"])
+    harden_git(c)
     return c
 
 def die(msg, code=1):
@@ -181,14 +182,576 @@ def reviewer_model(c, worker_model):
     if worker_model == tiers[1]: return tiers[2], False
     return (tiers[1] if tiers[1] != worker_model else tiers[0]), True
 
-def claude_cmd(c, prompt_file, settings, allowed, max_turns, model=None, extra=()):
-    cmd = ["claude", "-p", "--output-format", "json", "--max-turns", str(max_turns),
-           "--permission-mode", "acceptEdits", "--settings", str(settings),
-           "--allowedTools", ",".join(allowed),
-           "--append-system-prompt", Path(prompt_file).read_text()]
+# ---------------------------------------------------------------- isolation: agent commands and the test gate run sandboxed
+# Agents: Claude Code's own sandbox, set through --settings. Test and lint gate: Anthropic's sandbox runtime, srt.
+# Both: your home folder unreadable except what is listed, writes confined, network only to listed domains.
+
+SRT_VERSION = "0.0.83"   # the tested version
+SRT_INSTALL = f"npm install -g @anthropic-ai/sandbox-runtime@{SRT_VERSION}"
+SANDBOX_KEYS = ("domains", "local_network", "deny_read", "allow_read", "env", "files", "copy")
+
+def isolation(c):
+    v = c.get("isolation", "sandbox")
+    if v in ("sandbox", "off"): return v
+    if v == "user": die('isolation "user" (a separate macOS user) is not available yet; use "sandbox" (the default) or "off"')
+    die(f'forge.json isolation must be "sandbox" (the default) or "off", not {v!r}')
+
+def sandbox_config(c):
+    """forge.json sandbox, checked: a missing bracket or a wrong type stops instead of opening something."""
+    raw = c.get("sandbox", {})
+    if not isinstance(raw, dict): die("forge.json sandbox must be an object")
+    s = {k: v for k, v in raw.items() if not k.startswith("_")}
+    unknown = sorted(set(s) - set(SANDBOX_KEYS))
+    if unknown: die(f"forge.json sandbox: unknown key(s) {', '.join(unknown)} (known: {', '.join(SANDBOX_KEYS)})")
+    for k, v in s.items():
+        if k in ("domains", "deny_read", "allow_read"):
+            if not (isinstance(v, list) and all(isinstance(x, str) and x for x in v)): die(f'forge.json sandbox.{k} must be a list of strings: ["..."]')
+            if k != "domains" and not all(os.path.isabs(os.path.expanduser(x)) for x in v): die(f"forge.json sandbox.{k}: paths must be absolute or start with ~")
+        elif k == "local_network":
+            if not isinstance(v, bool): die("forge.json sandbox.local_network must be true or false")
+        elif not (isinstance(v, dict) and all(isinstance(x, str) for kv in v.items() for x in kv)):
+            die(f"forge.json sandbox.{k} must be an object of strings")
+        elif k == "copy" and not all(os.path.isabs(os.path.expanduser(x)) for x in v): die("forge.json sandbox.copy: sources must be absolute or start with ~")
+        elif k == "env" and not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", x) for x in v): die("forge.json sandbox.env: names must be letters, digits and _")
+    return s
+
+def _real(p): return str(Path(os.path.expanduser(str(p))).resolve())
+
+TILDE = re.compile(r"""(?<![^\s=:,;"'])~(?=$|[/\s=:,;"'])""")   # a "~" that starts a path, alone or after = : , ; quote or space
+
+def _tilde(text): return TILDE.sub(lambda m: os.path.expanduser("~"), str(text))
+
+# Sandboxed code owns the sandbox home, also while forge, unsandboxed, writes there. So forge works only relative to folders
+# it has opened without following links (a later swap cannot redirect that), takes back permissions removed from them, builds
+# files in a staging folder sandboxed code cannot write and renames them in, and removes whatever else it finds in the way: a
+# link, a pipe, a file where a folder goes.
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+KEEP = ".forge-keep"
+
+def _entry(fd, name):
+    try: return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError: return None
+
+def _unlock(fd, name):
+    """Give a folder its owner permissions back without following a link. If it cannot, the open that follows says why."""
+    try:
+        if hasattr(os, "O_PATH"):   # Linux has no chmod that does not follow links: go through an open descriptor
+            p = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try: os.chmod(f"/proc/self/fd/{p}", 0o700)
+            finally: os.close(p)
+        else: os.chmod(name, 0o700, dir_fd=fd, follow_symlinks=False)
+    except OSError: pass
+
+def _open_sub(fd, name):
+    try: sub = os.open(name, _DIR, dir_fd=fd)
+    except PermissionError: _unlock(fd, name); sub = os.open(name, _DIR, dir_fd=fd)
+    mode = stat.S_IMODE(os.fstat(sub).st_mode)
+    if mode & 0o700 != 0o700: os.fchmod(sub, mode | 0o700)
+    return sub
+
+def _remove(fd, name):
+    st = _entry(fd, name)
+    if st is None: return
+    if stat.S_ISDIR(st.st_mode):
+        sub = _open_sub(fd, name)
+        try:
+            for child in os.listdir(sub): _remove(sub, child)
+        finally: os.close(sub)
+        os.rmdir(name, dir_fd=fd)
+    else: os.unlink(name, dir_fd=fd)
+
+def _make_dir(fd, name):
+    """A descriptor for the folder `name` under fd, made as needed. The caller closes it."""
+    for _ in range(5):
+        try: return _open_sub(fd, name)
+        except FileNotFoundError:
+            try: os.mkdir(name, dir_fd=fd)
+            except FileExistsError: pass
+        except OSError as e:
+            if e.errno not in (errno.ELOOP, errno.ENOTDIR): raise   # anything else (too many open files, say) may pass: delete nothing
+            _remove(fd, name)
+    die(f"sandbox home: cannot make the folder {name}; something keeps replacing it")
+
+def _or_stop(fn):
+    """What forge cannot clear in the sandbox home (a locked file, say) stops it with a message, not a traceback."""
+    def run(*a):
+        try: return fn(*a)
+        except OSError as e:
+            home = shlex.quote(str(ROOT / "sandbox" / "home"))
+            die(f"sandbox home: {e}\nSandboxed code may have locked something there. Remove it and run again: "
+                f"chmod -R u+rwx {home}; rm -rf {home}   (macOS locked files: chflags -R nouchg {home} first)")
+    return run
+
+def sandbox_dir():
+    """forge's folder for the sandbox. Sandboxed code writes only its home/ and reads only what forge opens there."""
+    p = ROOT / "sandbox"; p.mkdir(parents=True, exist_ok=True)
+    return p.resolve()
+
+def _make_home(fd, name):
+    """A descriptor for the home folder `name` under fd, holding KEEP, which its sandbox may not write (no_write): so that
+    sandbox cannot remove or rename the folder either."""
+    home = _make_dir(fd, name)
+    st = _entry(home, KEEP)
+    if not (st and stat.S_ISREG(st.st_mode)):
+        _remove(home, KEEP); os.close(os.open(KEEP, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o400, dir_fd=home))
+    return home
+
+@_or_stop
+def sandbox_home():
+    """The agents' sandbox home: the one folder their commands may write besides a worktree. Never resolved through a link:
+    sandboxed code could put one in its place, and the next run would open whatever it points at. The test gate never uses
+    it (new_gate_home)."""
+    base = sandbox_dir(); fd = os.open(base, _DIR)
+    try: os.close(_make_home(fd, "home"))
+    finally: os.close(fd)
+    return base / "home"
+
+def _discard(fd, name):
+    try: _remove(fd, name)
+    except (OSError, RecursionError): pass   # locked, or nested too deep, by what ran in it; nothing uses it again
+
+def _gate_homes():
+    base = os.open(sandbox_dir(), _DIR)
+    try: return _make_dir(base, "g")   # a short name: tests put sockets under TMPDIR, whose paths must stay short
+    finally: os.close(base)
+
+@_or_stop
+def new_gate_home():
+    """A home folder for one gate run, holding only what forge puts there, which agents cannot write or read. Whatever an
+    agent or an earlier run left in a home (a Gradle init script, an .npmrc) therefore cannot decide a result. drop_gate_home
+    removes it; those left by killed runs go here."""
+    fd = _gate_homes()
+    try:
+        for old in os.listdir(fd):
+            owner = old.split("-")[0]
+            if owner.isdigit() and not pid_alive(int(owner)): _discard(fd, old)
+        while True:
+            name = f"{os.getpid()}-{os.urandom(2).hex()}"
+            try: os.mkdir(name, dir_fd=fd); break
+            except FileExistsError: pass
+        os.close(_make_home(fd, name))
+    finally: os.close(fd)
+    return sandbox_dir() / "g" / name
+
+@_or_stop
+def drop_gate_home(home):
+    fd = _gate_homes()
+    try: _discard(fd, home.name)
+    finally: os.close(fd)
+
+def _open_dir(home, parts):
+    """A descriptor for home/parts, made as needed. The caller closes it."""
+    fd = os.open(home, _DIR)
+    for part in parts:
+        below = _make_dir(fd, part); os.close(fd); fd = below
+    return fd
+
+def _split(rel):
+    parts = Path(rel).parts
+    if not parts or Path(rel).is_absolute() or ".." in parts: die(f"forge.json sandbox: {rel!r} must be a path inside the sandbox home")
+    return parts
+
+def _staging():
+    """(descriptor, unused name) in the staging folder, cleared of what interrupted runs left."""
+    base = os.open(sandbox_dir(), _DIR)
+    try: fd = _make_dir(base, "staging")
+    finally: os.close(base)
+    for stale in os.listdir(fd):
+        owner = stale.split(".")[0]
+        if owner.isdigit() and int(owner) != os.getpid() and not pid_alive(int(owner)): _remove(fd, stale)
+    return fd, f"{os.getpid()}.{os.urandom(4).hex()}"
+
+def _move_in(staging, tmp, fd, name):
+    """Rename a staged file or folder into place, over whatever is there. Sandboxed code running now can put something in the way
+    again, so try a few times, then say so."""
+    folder = stat.S_ISDIR(_entry(staging, tmp).st_mode)
+    for _ in range(5):
+        old = _entry(fd, name)
+        if old and (folder or stat.S_ISDIR(old.st_mode)): _remove(fd, name)
+        try: os.replace(tmp, name, src_dir_fd=staging, dst_dir_fd=fd); return
+        except OSError as e:
+            if e.errno not in (errno.EISDIR, errno.ENOTDIR, errno.ENOTEMPTY, errno.EEXIST): raise
+            if folder and e.errno in (errno.ENOTEMPTY, errno.EEXIST): return   # another forge process put the folder there first
+    die(f"sandbox home: cannot write {name}; something keeps replacing it")
+
+def _write_file(home, rel, data):
+    parts = _split(rel); fd = _open_dir(home, parts[:-1])
+    try:
+        staging, tmp = _staging()
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=staging), "wb") as f: f.write(data)
+            _move_in(staging, tmp, fd, parts[-1])
+        finally: _remove(staging, tmp); os.close(staging)
+    finally: os.close(fd)
+
+def _copy_tree(src, fd, name):
+    if src.is_symlink(): os.symlink(os.readlink(src), name, dir_fd=fd)
+    elif src.is_dir():
+        os.mkdir(name, dir_fd=fd); sub = os.open(name, _DIR, dir_fd=fd)
+        try:
+            for child in src.iterdir(): _copy_tree(child, sub, child.name)
+        finally: os.close(sub)
+    elif src.is_file():
+        mode = src.stat().st_mode & 0o777
+        with open(src, "rb") as i, os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd), "wb") as o:
+            os.fchmod(o.fileno(), mode); shutil.copyfileobj(i, o)
+
+def _there(st): return bool(st) and (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode))   # not a link or a pipe
+
+def _add_missing(src, fd, name):
+    """Add to fd/name what src has and it lacks, however deep. Each missing file or folder appears whole or not at all."""
+    if not (src.is_symlink() or src.is_dir() or src.is_file()): return   # a pipe or a socket: nothing to copy
+    st = _entry(fd, name)
+    if src.is_symlink():
+        if st and stat.S_ISLNK(st.st_mode) and os.readlink(name, dir_fd=fd) == os.readlink(src): return
+    elif _there(st) and stat.S_ISDIR(st.st_mode) == src.is_dir():
+        if src.is_dir():
+            sub = _open_sub(fd, name)
+            try:
+                for child in src.iterdir(): _add_missing(child, sub, child.name)
+            finally: os.close(sub)
+        return
+    staging, tmp = _staging()
+    try: _copy_tree(src, staging, tmp); _move_in(staging, tmp, fd, name)
+    finally: _remove(staging, tmp); os.close(staging)
+
+def _copy_in(home, src, rel):
+    parts = _split(rel); fd = _open_dir(home, parts[:-1])
+    try: _add_missing(src, fd, parts[-1])
+    finally: os.close(fd)
+
+def java_options(h):
+    """Java ignores HOME and TMPDIR: point its home and temp folders into the sandbox home too."""
+    return f'"-Duser.home={h}" "-Djava.io.tmpdir={h / "tmp"}"'
+
+def _forge_file(name, data):
+    """A file in forge's sandbox folder that sandboxed commands read and cannot write, replaced whole."""
+    base = sandbox_dir(); fd, tmp = tempfile.mkstemp(prefix=".new-", dir=base)
+    with os.fdopen(fd, "wb") as f: f.write(data)
+    os.replace(tmp, base / name)
+    return base / name
+
+def sandbox_gitconfig():
+    return _forge_file("gitconfig", b"[core]\n\texcludesFile = /dev/null\n")
+
+def sandbox_exports(c, home=None):
+    """Shell lines for sandboxed commands only: git without forge's hardening and with a config they can read (yours is
+    unreadable: git would stop), tool caches inside the sandbox home, and forge.json sandbox.env. None of this goes in the
+    environment of a process that runs unsandboxed: sandboxed code can write those folders."""
+    h = home or sandbox_home(); plain = without_git_hardening(dict(os.environ))
+    lines = [f"unset {k}" for k in os.environ if k not in plain] + [f"export {k}={shlex.quote(v)}" for k, v in plain.items() if os.environ.get(k) != v]
+    env = {"npm_config_cache": str(h / "npm"), "GRADLE_USER_HOME": str(h / "gradle"), "ANDROID_USER_HOME": str(h / "android"),
+           "GIT_CONFIG_GLOBAL": str(sandbox_gitconfig())}
+    mine = {k: _tilde(v) for k, v in sandbox_config(c).get("env", {}).items()}
+    java = " ".join(filter(None, [java_options(h), mine.pop("JAVA_TOOL_OPTIONS", "")]))
+    lines += [f"export {k}={shlex.quote(v)}" for k, v in {**env, **mine}.items()]
+    # the sandbox may set JAVA_TOOL_OPTIONS itself (its proxy agent), so these are appended
+    lines.append(f'export JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}}"{shlex.quote(" " + java)}')
+    return "\n".join(lines) + "\n"
+
+def sandbox_env_file(c):
+    """Claude Code runs this file before each of an agent's commands (CLAUDE_ENV_FILE)."""
+    return _forge_file("env.sh", sandbox_exports(c).encode())
+
+def git_data(root):
+    """The git data of a mapped repo (its .git, or what that file points to). Only for folders sandboxed code cannot write."""
+    dot = Path(root) / ".git"
+    if dot.is_dir(): return dot
+    if not dot.is_file(): return None
+    own = Path(root) / dot.read_text().split("gitdir:", 1)[-1].strip()
+    common = own / "commondir"
+    return own / common.read_text().strip() if common.exists() else own
+
+def checkout_of(c, work):
+    """(mapped repo, its git data) that a folder belongs to, from forge's repo list and that repo's own worktree records,
+    never from a file in the folder itself: sandboxed code may have written it. (None, None) if it belongs to none."""
+    work = Path(_real(work))
+    roots = {Path(_real(r)) for r in list(repos(c).values()) + [c.get("repo")] if r}
+    for root in sorted(roots, key=lambda r: (-len(r.parts), str(r))):   # a repo inside another comes first
+        data = git_data(root)
+        if not data: continue
+        if work == root or root in work.parents: return root, data
+        for record in (data / "worktrees").glob("*/gitdir"):   # the worktree's .git file, absolute or relative to the record
+            if _real((record.parent / record.read_text().strip()).parent) == str(work): return root, data
+    return None, None
+
+def sandbox_paths(c, cwd, also_read=(), box_home=None):
+    """(deny_read, allow_read): your home, forge's folder and forge's login are unreadable; the working folder, its git data, the sandbox home,
+    folders handed to the agent, sandbox.allow_read and box_home (else the agents' sandbox home) are opened again. None of those may hold your home, forge's login or
+    forge itself, whose folder (config, logs, other tasks) is unreadable wherever it is installed."""
+    s = sandbox_config(c); home = Path(_real("~")); account = Path(_real(account_dir(c))); work = _real(cwd)
+    forge = Path(_real(ROOT))
+    git = checkout_of(c, work)[1]   # a worktree keeps its history in the main checkout's .git
+    asked = [work] + ([_real(git)] if git else []) + [_real(p) for p in also_read] + [_real(p) for p in s.get("allow_read", [])]
+    for p in map(Path, asked):
+        if p == home or p in home.parents: die(f"{p} holds your home folder; forge will not open it to sandboxed code")
+        if p == account or p in account.parents or account in p.parents:
+            die(f"{p} holds forge's Claude login ({account}); forge will not open it to sandboxed code")
+        if p == forge or p in forge.parents: die(f"{p} holds forge's own folder ({forge}); forge will not open it to sandboxed code")
+    plans = [_real(c["plans_dir"])] if c.get("plans_dir") else []
+    deny = [str(home), str(account), str(forge)] + plans + [_real(p) for p in s.get("deny_read", [])]
+    own = [str(box_home or sandbox_home()), str(sandbox_dir() / "env.sh"), str(sandbox_dir() / "gitconfig")]
+    return list(dict.fromkeys(deny)), list(dict.fromkeys(asked + own))
+
+def submodule_pointers(root, depth=0):
+    """<submodule>/.git for every submodule in a checkout's index, which sandboxed code cannot write."""
+    if not (Path(root) / ".git").exists(): return []
+    r = subprocess.run(["git", "ls-files", "-z", "--stage"], cwd=root, capture_output=True)
+    out = []
+    for entry in r.stdout.split(b"\0"):
+        if not entry.startswith(b"160000 "): continue
+        sub = Path(root) / os.fsdecode(entry.split(b"\t", 1)[1]); out.append(str(sub / ".git"))
+        if depth < 5 and (sub / ".git").exists(): out += submodule_pointers(sub, depth + 1)
+    return out
+
+def no_write(cwd, home=None):
+    """What sandboxed code may not write inside the folders it otherwise may: the working folder's .git (a folder or a pointer
+    file) and each submodule's, because forge's own git, unsandboxed, trusts what they hold; and KEEP in the sandbox home."""
+    work = _real(cwd)
+    return [str(Path(work) / ".git")] + submodule_pointers(work) + [str((home or sandbox_home()) / KEEP)]
+
+# ---- files in a repository checkout. Sandboxed code writes there (a worktree; the main checkout, where the gate runs at ticket
+# close) and forge reads and writes there unsandboxed: no link on the way is followed, and only ordinary files are used.
+
+REPO_READ_LIMIT = 2_000_000   # bytes
+
+def _repo_parent(root, rel, make=False):
+    """(descriptor of the folder holding root/rel, its name there). OSError if anything on the way is a link or not a folder."""
+    parts = Path(rel).parts
+    if not parts or Path(rel).is_absolute() or ".." in parts: raise OSError(errno.EINVAL, "not a path inside the checkout")
+    fd = os.open(os.path.realpath(root), _DIR)
+    try:
+        for part in parts[:-1]:
+            if make:
+                try: os.mkdir(part, dir_fd=fd)
+                except FileExistsError: pass
+            below = os.open(part, _DIR, dir_fd=fd); os.close(fd); fd = below
+    except BaseException: os.close(fd); raise
+    return fd, parts[-1]
+
+def repo_read(root, rel, limit=REPO_READ_LIMIT):
+    """Up to limit + 1 bytes of root/rel (one over tells the caller there is more). None if there is no such file, or if forge
+    will not read it, which it says."""
+    try:
+        fd, name = _repo_parent(root, rel)
+        try: f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)   # NONBLOCK: a pipe must not hang forge
+        finally: os.close(fd)
+        try:
+            if not stat.S_ISREG(os.fstat(f).st_mode): raise OSError(errno.EINVAL, "not an ordinary file")
+            with os.fdopen(f, "rb", closefd=False) as h: return h.read(limit + 1)
+        finally: os.close(f)
+    except FileNotFoundError: return None
+    except OSError as e:
+        print(f"forge: not reading {Path(root) / rel}: a link, or not an ordinary file ({e.strerror})", file=sys.stderr); return None
+
+def repo_text(root, rel, limit=REPO_READ_LIMIT):
+    data = repo_read(root, rel, limit)
+    return None if data is None else data[:limit].decode(errors="replace")
+
+def repo_write(root, rel, data, mode=None):
+    """root/rel as a new ordinary file: a link of that name is replaced, not written through. A link on the way stops forge."""
+    try:
+        fd, name = _repo_parent(root, rel, make=True); tmp = f".forge-{os.urandom(6).hex()}"
+        try:
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=fd), "wb") as h:
+                if mode is not None: os.fchmod(h.fileno(), mode)
+                h.write(data)
+            os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            try: os.unlink(tmp, dir_fd=fd)
+            except FileNotFoundError: pass
+            os.close(fd)
+    except OSError as e:
+        die(f"forge will not write {Path(root) / rel}: {e.strerror}. Something there is a link, or not what forge expects: look at it, remove it, and run again.")
+
+def repo_unlink(root, rel):
+    """Remove the file or link root/rel; nothing reached through a link."""
+    try:
+        fd, name = _repo_parent(root, rel)
+        try: os.unlink(name, dir_fd=fd)
+        finally: os.close(fd)
+    except OSError: pass
+
+def in_checkout(c, path):
+    """(root, path below it) when path is inside a mapped repo or the worktrees, judged by its name, without following links."""
+    p = Path(os.path.abspath(os.path.expanduser(str(path))))
+    for root in [WT_ROOT] + list(repos(c).values()) + [c.get("repo")]:
+        if not root: continue
+        root = os.path.expanduser(str(root))
+        for base in (Path(os.path.abspath(root)), Path(os.path.realpath(root))):
+            if base in p.parents: return base, p.relative_to(base)
+    return None
+
+def read_doc(c, path):
+    """A document you named. Inside a checkout it is read like any file there."""
+    inside = in_checkout(c, path)
+    if not inside: return Path(os.path.expanduser(str(path))).read_text()
+    data = repo_read(*inside)
+    if data is None or len(data) > REPO_READ_LIMIT: die(f"cannot read {path} (missing, a link, or over {REPO_READ_LIMIT} bytes)")
+    return data.decode()
+
+def write_doc(c, path, text):
+    inside = in_checkout(c, path)
+    if inside: repo_write(*inside, text.encode())
+    else: Path(os.path.expanduser(str(path))).write_text(text)
+
+# ---- forge's own git, and the project instructions
+
+GIT_MARK = "FORGE_GIT_CONFIG_BASE"
+
+def harden_git(c):
+    """While isolation is on, forge's own git (unsandboxed) runs no repository hooks and no fsmonitor command: a hook may run
+    files that sandboxed code can write (.husky, a pre-commit config). forge.json "git_hooks": true keeps your hooks.
+    Nor does it enter a repository inside a checkout (see nested_repos)."""
+    if isolation(c) == "off" or GIT_MARK in os.environ: return
+    # diff.ignoreSubmodules: git status and diff do not enter a nested repository, whose own config could name a filter to run
+    pairs = [("core.fsmonitor", "false"), ("diff.ignoreSubmodules", "all")] + ([] if c.get("git_hooks") is True else [("core.hooksPath", os.devnull)])
+    base = int(os.environ.get("GIT_CONFIG_COUNT") or 0); os.environ[GIT_MARK] = str(base)
+    for i, (k, v) in enumerate(pairs, base): os.environ[f"GIT_CONFIG_KEY_{i}"] = k; os.environ[f"GIT_CONFIG_VALUE_{i}"] = v
+    os.environ["GIT_CONFIG_COUNT"] = str(base + len(pairs))
+
+def without_git_hardening(env):
+    """env as it was before harden_git: for your own scripts, and for sandboxed commands, whose git behaves as usual."""
+    if GIT_MARK not in env: return env
+    base = int(env.pop(GIT_MARK))
+    for i in range(base, int(env.get("GIT_CONFIG_COUNT") or 0)): env.pop(f"GIT_CONFIG_KEY_{i}", None); env.pop(f"GIT_CONFIG_VALUE_{i}", None)
+    if base: env["GIT_CONFIG_COUNT"] = str(base)
+    else: env.pop("GIT_CONFIG_COUNT", None)
+    return env
+
+INSTRUCTIONS_LIMIT = 100_000   # bytes of project instructions
+ARG_LIMIT = 120_000   # bytes for the whole system prompt: Linux refuses one command-line argument over 128 KiB
+
+def project_instructions(c, cwd, limit=INSTRUCTIONS_LIMIT):
+    """The repo's committed CLAUDE.md files and .claude/rules, as committed on the base branch. Claude Code does not load them
+    when repo settings are off, and the working copy may hold what an agent wrote."""
+    root = checkout_of(c, cwd)[0]
+    if not root: return ""
+    def git(*a):
+        r = subprocess.run(["git", *a], cwd=root, capture_output=True)
+        return subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode(errors="replace"), "")
+    base = c.get("base_branch")
+    refs = [f"origin/{base}", base] if base else []   # origin's first: worktrees are built from it
+    ref = next((x for x in refs if git("rev-parse", "--verify", "--quiet", x).returncode == 0), "HEAD")
+    parts, size = [], 0
+    def rule(name): return name.startswith(".claude/rules/") and name.endswith(".md")
+    found = [line.split("\t", 1) for line in git("ls-tree", "-r", "-z", ref).stdout.split("\0") if "\t" in line]
+    found = [(info, name) for info, name in found if name == "CLAUDE.md" or name.endswith("/CLAUDE.md") or rule(name)]
+    # the repo-wide file first, then the rules, then folders from the top down: what does not fit is the most local
+    for info, name in sorted(found, key=lambda f: (f[1] != "CLAUDE.md", not rule(f[1]), f[1].count("/"), f[1])):
+        text = git("show", f"{ref}:{name}").stdout
+        if info.startswith("120000"): text = git("show", f"{ref}:{os.path.normpath(os.path.join(os.path.dirname(name), text.strip()))}").stdout   # a link
+        part = f"## {name}\n{text}"
+        if size + len(part.encode()) > limit: part = f"## {name}\n(not included: too long; read the file)"
+        if size + len(part.encode()) > limit: parts.append("(further instruction files are not listed)"); break
+        parts.append(part); size += len(part.encode()) + 2
+    if not parts: return ""
+    return ("# Project instructions\nThe repository's committed instruction files; follow them. One in a subfolder applies to that "
+            "folder.\n\n" + "\n\n".join(parts))
+
+@_or_stop
+def fill_sandbox_home(c, home=None):
+    """sandbox.copy {source: path}: copy what is missing (a downloaded toolchain, say). sandbox.files {path: text}: write."""
+    s = sandbox_config(c); home = home or sandbox_home()
+    os.close(_open_dir(home, ["tmp"]))
+    for src, rel in s.get("copy", {}).items():
+        _split(rel); src = Path(_real(src))
+        if src.exists(): _copy_in(home, src, rel)
+    for rel, text in s.get("files", {}).items():
+        _write_file(home, rel, _tilde(text).encode())
+
+def hook_settings():
+    guard = str(ROOT / "bin" / "guard.py")
+    return {"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+                                      "hooks": [{"type": "command", "command": f"python3 {shlex.quote(guard)}"}]}]}}
+
+def agent_settings(c, settings_file, cwd, add_dirs=(), unsandboxed=()):
+    """The settings one agent runs with: the guard hook, and the sandbox unless isolation is off. unsandboxed: command patterns
+    that run outside it (only the refiner's tracker read, which the guard also pins to the exact command)."""
+    p = Path(settings_file)
+    st = json.loads(p.read_text()) if p.exists() else hook_settings()
+    if isolation(c) == "off": return st
+    s = sandbox_config(c); deny, allow = sandbox_paths(c, cwd, add_dirs)
+    st["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False,
+                     "network": {"allowedDomains": list(s.get("domains", [])), "strictAllowlist": True,
+                                 "allowLocalBinding": bool(s.get("local_network", False))},
+                     "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [str(sandbox_home())], "denyWrite": no_write(cwd)}}
+    if unsandboxed: st["sandbox"]["excludedCommands"] = list(unsandboxed)
+    st.setdefault("permissions", {})["blockReadsOutsideWorkingDirectories"] = True   # the Read tool, which the sandbox does not cover
+    return st
+
+def srt_problem(settings=None, env=None):
+    """Why the gate's sandbox cannot start, or None. With a settings file, tries to start it."""
+    if not shutil.which("srt"): return f"srt (the sandbox runtime) is not installed. Install it: {SRT_INSTALL}"
+    if settings is None: return None
+    r = subprocess.run(["srt", "-s", str(settings), "-c", "true"], text=True, capture_output=True, env=env)
+    return None if r.returncode == 0 else f"srt could not start the sandbox: {(r.stderr or r.stdout).strip()[-400:]}"
+
+@contextlib.contextmanager
+def stoppable():
+    """While open, `kill` and a closed terminal (SIGTERM, SIGHUP) raise SystemExit, so that cleanup runs. A signal you have
+    set to be ignored (nohup) stays ignored."""
+    def stop(num, frame): sys.exit(128 + num)
+    old = {}
+    with contextlib.suppress(ValueError):   # signals can only be set from the main thread
+        for num in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(num) == signal.SIG_DFL: old[num] = signal.signal(num, stop)
+    try: yield
+    finally:
+        for num, was in old.items(): signal.signal(num, was)
+
+def run_srt(cmd, **kw):
+    """Run srt in its own session, so that what a run leaves behind (a server, a daemon) is stopped when the run is over."""
+    with stoppable():   # a run in its own session no longer gets the terminal's signals: forge has to stop it
+        p = subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, **kw)
+        try: out, err = p.communicate()
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError): os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+def run_sandboxed(c, cmd, cwd, env):
+    """Run a shell command under srt. Returns (CompletedProcess, None), or (None, why) when it could not be sandboxed, in which
+    case nothing ran."""
+    why = srt_problem()
+    if why: return None, why
+    h = new_gate_home(); path = None
+    try:
+        fill_sandbox_home(c, h)
+        deny, allow = sandbox_paths(c, cwd, box_home=h); s = sandbox_config(c)
+        box = {"network": {"allowedDomains": list(s.get("domains", [])), "deniedDomains": [], "allowLocalBinding": bool(s.get("local_network", False))},
+               "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [_real(cwd), str(h)], "denyWrite": no_write(cwd, h)}}
+        fd, path = tempfile.mkstemp(prefix="gate-", suffix=".json", dir=sandbox_dir())   # outside what the sandbox may write
+        with os.fdopen(fd, "w") as f: json.dump(box, f)
+        why = srt_problem(path, env)
+        if why: return None, why
+        # HOME, TMPDIR and the rest are set inside the sandbox only: srt runs unsandboxed, so it must not look for code or
+        # settings where sandboxed code can write, and it keeps its sockets in the usual TMPDIR, where paths are short enough.
+        # No Gradle daemon: it would outlive this run's home.
+        inside = (f"{sandbox_exports(c, h)}export HOME={shlex.quote(str(h))} TMPDIR={shlex.quote(str(h / 'tmp'))}\n"
+                  f'export GRADLE_OPTS="${{GRADLE_OPTS:-}} -Dorg.gradle.daemon=false"\n{cmd}')
+        r = run_srt(["srt", "-s", path, "-c", inside], cwd=cwd, env=env)
+        r.box = box["filesystem"]; return r, None
+    finally:
+        if path: Path(path).unlink(missing_ok=True)
+        drop_gate_home(h)
+
+def claude_cmd(c, prompt_file, settings, allowed, max_turns, model=None, extra=(), cwd=None, unsandboxed=()):
+    """The one place an agent's command line is built. cwd: the folder the agent will run in."""
+    if isolation(c) != "off": fill_sandbox_home(c)   # the agents' own test runs need the same toolchain files as the gate
+    extra = list(extra)
+    add_dirs = [extra[i + 1] for i, a in enumerate(extra[:-1]) if a == "--add-dir"]
+    cmd = ["claude", "-p", "--output-format", "json", "--max-turns", str(max_turns), "--permission-mode", "acceptEdits",
+           "--settings", json.dumps(agent_settings(c, settings, cwd or c["repo"], add_dirs, unsandboxed)),
+           "--allowedTools", ",".join(allowed)]
+    if isolation(c) != "off": cmd += ["--setting-sources", "user"]   # a repo's own settings must not loosen the sandbox
+    system = [Path(prompt_file).read_text()] if prompt_file else []
+    if isolation(c) != "off":
+        room = min(INSTRUCTIONS_LIMIT, ARG_LIMIT - sum(len(t.encode()) for t in system))
+        system += [t for t in [project_instructions(c, cwd or c["repo"], room)] if t]
+    if system: cmd += ["--append-system-prompt", "\n\n".join(system)]
     if model: cmd += ["--model", model]
-    cmd += list(extra)
-    return cmd
+    return cmd + extra
 
 def cross_repo(c):
     """(--add-dir flags, a note for the prompt) so refiner, tech lead and planner can read every mapped repo, not just the one they run in. Workers never get this."""
@@ -243,6 +806,7 @@ def agent_env(c):
     A paid-vendor key must never reach an agent; the owner runs live tests. Extra names via forge.json strip_env; keep_env whitelists."""
     keep = set(c.get("keep_env", [])); extra = set(c.get("strip_env", []))
     env = {k: v for k, v in os.environ.items() if k in keep or not (SECRET_ENV.search(k) or k in extra)}
+    if isolation(c) != "off": env["CLAUDE_ENV_FILE"] = str(sandbox_env_file(c))
     env["CLAUDE_CONFIG_DIR"] = str(account_dir(c))
     return sdk_env(env)
 
@@ -316,6 +880,22 @@ def git_env(c):
     if i.get("ssh_command"): env["GIT_SSH_COMMAND"] = i["ssh_command"]
     elif i.get("ssh_key"): env["GIT_SSH_COMMAND"] = f"ssh -i {shlex.quote(os.path.expanduser(i['ssh_key']))} -o IdentitiesOnly=yes"
     return env
+
+def push_branch(c, cwd, branch):
+    """git push -u origin <branch>. While forge's git runs no hooks, git-lfs's pre-push hook does not either, so forge uploads the
+    branch's large files first; if that fails, nothing is pushed. Without git-lfs it pushes as git would, and says so when the
+    repo mentions LFS. Returns the CompletedProcess that decided it."""
+    env = git_env(c)
+    if isolation(c) != "off" and c.get("git_hooks") is not True:
+        if sh(["git", "lfs", "version"], cwd=cwd, check=False).returncode == 0:
+            tracked = sh(["git", "lfs", "ls-files", branch], cwd=cwd, check=False)
+            if tracked.returncode != 0 or tracked.stdout.strip():
+                up = sh(["git", "lfs", "push", "origin", branch], cwd=cwd, check=False, env=env)
+                if up.returncode != 0: return up
+        elif sh(["git", "grep", "-q", "-E", "^[^#]*filter=lfs", branch, "--", ":(glob)**/.gitattributes"], cwd=cwd, check=False).returncode == 0:
+            print(f"forge: {branch} mentions Git LFS but git-lfs is not installed, so no large files are uploaded (if it has any: "
+                  f"install git-lfs, then git lfs push origin {branch})", file=sys.stderr)
+    return sh(["git", "push", "-u", "origin", branch], cwd=cwd, check=False, env=env)
 
 def check_identity(c, repo):
     """Compare what git would use in this repo with forge.json identity. Returns (ok, resolved_name, resolved_email)."""
@@ -419,6 +999,19 @@ def ticket_close(c, key, superseded_by=None, reason=""):
                 else: (task_dir(t) / "state.json").write_text(text)
         raise
 
+def close_gate(c, rname, rpath, test_cmd):
+    """The test run at ticket close, in a throwaway checkout of the base branch. Tests may write to their folder, and a folder
+    that is your own checkout would keep what they leave (ignored files, a node_modules) for your next build to run, unsandboxed."""
+    wt = WT_ROOT / f"close-{os.getpid()}-{os.urandom(4).hex()}"
+    sh(["git", "worktree", "add", "--detach", str(wt), c["base_branch"]], cwd=rpath)
+    try:
+        seed_worktree(c, rname, rpath, wt)
+        return run_gate(test_cmd, wt)
+    finally:
+        sh(["git", "worktree", "remove", "--force", str(wt)], cwd=rpath, check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+        sh(["git", "worktree", "prune"], cwd=rpath, check=False)
+
 def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     if superseded_by:
         for t, s, st in tasks:
@@ -440,7 +1033,7 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
     sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))
     print(f"running {test_cmd} on {rname} {c['base_branch']}…", flush=True)
-    status, tail = run_gate(test_cmd, rpath)
+    status, tail = close_gate(c, rname, rpath, test_cmd)
     if status != "green": print(tail[-2000:]); die(f"{c['base_branch']} is {status}; not closing {key}")
     prs = [st.get("pr_url") for t, s, st in tasks if st.get("pr_url")]
     wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
@@ -696,11 +1289,13 @@ def cmd_refine(args):
     allowed = ["Read", "Glob", "Grep", "LS"] + ([f"Bash({read[0]}:*)"] if read else [])
     model = (c.get("models") or {}).get("refiner", "sonnet")
     xflags, xnote = cross_repo(c)
-    cmd = claude_cmd(c, PROMPTS / "refiner.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags)
+    refiner_cmd = lambda cwd: claude_cmd(c, PROMPTS / "refiner.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags, cwd=cwd,
+                                         unsandboxed=[f"{read[0]} *"] if read else [])   # the tracker read needs your login
     body = (f"TICKET {key}:\n\n{ticket}\n\n{xnote}\n\n" +
             (f"Tracker read command for linked issues (the only command you may run; anything else is refused): {read[1]}" if read else "Tracker read command: (none; you may not run commands)"))
     m = re.search(r"^repo:\s*([\w-]+)", ticket, re.M)
     _, rpath, _, _ = repo_for(c, m.group(1) if m else None)
+    cmd = refiner_cmd(rpath)
     env = agent_env(c); env["FORGE_BASH_ONLY"] = read[2] if read else ""   # the guard refuses every other Bash command
     print(f"refining with {model} in {rpath}…", flush=True)
     res = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=env)
@@ -732,17 +1327,19 @@ def decisions_context(c, ticket_text, rpath):
         sp = plans_dir(c) / "_discovery" / m.group(1) / "status.json"
         if sp.exists(): doc = json.loads(sp.read_text()).get("doc")
     doc = doc or c.get("decisions_doc")
-    if doc and Path(os.path.expanduser(doc)).exists():
-        parts.append(f"DECISIONS DOCUMENT ({doc}):\n" + Path(os.path.expanduser(doc)).read_text()[:60000])
-    reg = Path(rpath) / "docs" / "decisions" / "p-items.md"
-    if reg.exists(): parts.append("P-ITEM REGISTER (docs/decisions/p-items.md):\n" + reg.read_text()[:20000])
+    if doc and os.path.lexists(os.path.expanduser(doc)):
+        inside = in_checkout(c, doc)
+        text = repo_text(*inside, 60000) if inside else Path(os.path.expanduser(doc)).read_text()
+        if text is not None: parts.append(f"DECISIONS DOCUMENT ({doc}):\n{text[:60000]}")
+    reg = repo_text(rpath, "docs/decisions/p-items.md", 20000)
+    if reg is not None: parts.append("P-ITEM REGISTER (docs/decisions/p-items.md):\n" + reg)
     return "\n\n".join(parts)
 
 def techlead_answers(c, key, ticket_text, questions, rpath):
     model = model_for(c, "tech_lead")
     allowed = ["Read", "Glob", "Grep", "LS", "WebSearch", "WebFetch"]
     xflags, xnote = cross_repo(c)
-    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags)
+    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags, cwd=rpath)
     body = (f"MODE ANSWER\n\nTICKET {key}:\n{ticket_text}\n\n{xnote}\n\nQUESTIONS:\n" + json.dumps(questions, indent=2) +
             "\n\n" + decisions_context(c, ticket_text, rpath))
     print(f"tech lead ({model}) drafting answers to {len(questions)} question(s)…", flush=True)
@@ -899,7 +1496,7 @@ def disc_dir(c, project):
     d = plans_dir(c) / "_discovery" / project; d.mkdir(parents=True, exist_ok=True); return d
 
 def run_role(c, role, prompt_file, body, model, cwd=None, ref=""):
-    cmd = claude_cmd(c, PROMPTS / prompt_file, REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 30, model)
+    cmd = claude_cmd(c, PROMPTS / prompt_file, REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 30, model, cwd=cwd or c["repo"])
     print(f"  {role} ({model})…", flush=True)
     r = subprocess.run(cmd, input=body, cwd=cwd or c["repo"], text=True, capture_output=True, env=agent_env(c))
     (LOGS / f"discover-{role}-{datetime.now():%m%d-%H%M%S}.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
@@ -951,7 +1548,7 @@ def cmd_discover_answer(c, project, doc_override=None):
     q = json.loads(qp.read_text())
     doc_path = Path(doc_override) if doc_override else (Path(json.loads(sp.read_text()).get("doc", "")) if sp.exists() else None)
     if not doc_path or not doc_path.exists(): die("cannot find the decisions document for this discovery; pass it: forge discover answer NAME --doc decisions/trainer.md")
-    doc = doc_path.read_text()
+    doc = read_doc(c, doc_path)
     existing = {}
     m = re.search(r"^## ANSWERS\s*$(.*)", doc, re.M | re.S)
     if m:
@@ -980,7 +1577,7 @@ def cmd_discover_answer(c, project, doc_override=None):
     if not answers: print("nothing recorded"); return
     block = "## ANSWERS\n\nAnswered via forge discover answer; later lines override earlier ones.\n\n" + "\n".join(f"- {k}: {v}" for k, v in answers.items()) + "\n"
     doc = re.sub(r"^## ANSWERS\s*$.*", block, doc, flags=re.M | re.S) if m else doc.rstrip() + "\n\n" + block
-    doc_path.write_text(doc)
+    write_doc(c, doc_path, doc)
     unanswered = [x.get("id") for x in blocking if x.get("id") not in answers]
     print(f"wrote {len(answers)} answer(s) to {doc_path}")
     lead = ("still open: " + ", ".join(unanswered) + "  — answer or defer them, then: ") if unanswered else "all blocking questions answered — now: "
@@ -991,7 +1588,7 @@ def cmd_discover(args):
     if args[0] == "answer":
         if len(args) < 2: die("usage: forge discover answer NAME [--doc decisions.md]")
         cmd_discover_answer(cfg(), args[1], args[args.index("--doc") + 1] if "--doc" in args else None); return
-    c = cfg(); doc_path = Path(args[0]); doc = doc_path.read_text()
+    c = cfg(); doc_path = Path(args[0]); doc = read_doc(c, doc_path)
     project = args[args.index("--project") + 1] if "--project" in args else re.sub(r"[^a-z0-9]+", "-", doc_path.stem.lower()).strip("-")
     d = disc_dir(c, project); cwd = next(iter(repos(c).values()))
     # pass 1: questions
@@ -1027,7 +1624,7 @@ def cmd_backlog_resolve(c, project, doc_override=None):
     sp = d / "status.json"
     doc_path = Path(doc_override) if doc_override else (Path(json.loads(sp.read_text()).get("doc", "")) if sp.exists() else None)
     if not doc_path or not doc_path.exists(): die("cannot find the decisions document; pass --doc decisions/trainer.md")
-    doc = doc_path.read_text()
+    doc = read_doc(c, doc_path)
     res_p = d / "resolutions.json"; res = json.loads(res_p.read_text()) if res_p.exists() else {"accepted": [], "dismissed": [], "answers": []}
     items = [("finding", f) for f in g(chal, "findings", [])] + [("question", {"question": q}) for q in g(chal, "questions_for_human", [])]
     items += [("missing", m) for m in g(chal, "missing_stories", [])]
@@ -1051,7 +1648,7 @@ def cmd_backlog_resolve(c, project, doc_override=None):
             if a == "?":
                 model = (c.get("models") or {}).get("discover_challenger", "sonnet")
                 body = f"DOCUMENT:\n{doc}\n\nYou previously raised this item:\n{json.dumps(it, indent=1)}\n\nIn at most 8 lines: why it matters for THIS project, what breaks if ignored, and the smallest concrete decision the human could make to close it. Cite D/P/Q ids. No JSON, plain text."
-                cmd = ["claude", "-p", "--output-format", "json", "--max-turns", "1", "--permission-mode", "acceptEdits", "--settings", str(REVIEWER_SETTINGS), "--allowedTools", "Read", "--model", model]
+                cmd = claude_cmd(c, None, REVIEWER_SETTINGS, ["Read"], 1, model, cwd=c["repo"])
                 r = subprocess.run(cmd, input=body, cwd=c["repo"], text=True, capture_output=True, env=agent_env(c))
                 ledger_record("challenger", model, f"{project}:resolve", r.stdout)
                 try: print("      " + json.loads(r.stdout).get("result", "").strip().replace("\n", "\n      "))
@@ -1070,7 +1667,7 @@ def cmd_backlog_resolve(c, project, doc_override=None):
     res_p.write_text(json.dumps(res, indent=2))
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     block = f"\n\n## DECISIONS from challenger review ({stamp})\n\nThese override earlier D/P items where they conflict. DISMISSED lines are closed; do not raise them again.\n\n" + "\n".join(f"- {x}" for x in decisions) + "\n"
-    doc_path.write_text(doc.rstrip() + block)
+    write_doc(c, doc_path, doc.rstrip() + block)
     print(f"wrote {len(decisions)} decision(s) to {doc_path}\nnext: forge discover {doc_path} --project {project}   (one re-run; the challenger sees your dismissals)")
 
 def cmd_backlog(args):
@@ -1116,8 +1713,8 @@ def cmd_backlog(args):
             src = d / f"CLAUDE.{repo_name}.md"
             if src.exists() and Path(path).is_dir():
                 dst = Path(path) / "CLAUDE.md"
-                if dst.exists() and "--overwrite-claude-md" not in args: print(f"  {dst} exists; left alone (pass --overwrite-claude-md)")
-                else: dst.write_text(redact(c, src.read_text())); print(f"  wrote {dst}")
+                if os.path.lexists(dst) and "--overwrite-claude-md" not in args: print(f"  {dst} exists; left alone (pass --overwrite-claude-md)")
+                else: repo_write(path, "CLAUDE.md", redact(c, src.read_text()).encode()); print(f"  wrote {dst}")
         (d / "status.json").write_text(json.dumps({"project": project, "status": "approved", "updated": now()}))
         manual = [st["id"] for st in b["stories"] if not st.get("forgeable", True)]
         kind = tracker(c).get("kind", "none")
@@ -1187,9 +1784,7 @@ def cmd_init(_):
     if not shutil.which("claude"): die("claude CLI not found on PATH (npm i -g @anthropic-ai/claude-code)")
     if not shutil.which("git"): die("git not found")
     c = cfg()
-    guard = str(ROOT / "bin" / "guard.py")
-    hooks = {"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
-                                       "hooks": [{"type": "command", "command": f"python3 {shlex.quote(guard)}"}]}]}}
+    hooks = hook_settings()
     WORKER_SETTINGS.parent.mkdir(exist_ok=True)
     WORKER_SETTINGS.write_text(json.dumps(hooks, indent=2))
     REVIEWER_SETTINGS.write_text(json.dumps(hooks, indent=2))
@@ -1250,7 +1845,7 @@ def read_plan(c, key):
 def run_planner(c, ticket_text, prev=None, feedback=None, repo=None):
     stamp = datetime.now().strftime("%m%d-%H%M%S")
     xflags, xnote = cross_repo(c)
-    cmd = claude_cmd(c, PROMPTS / "planner.md", REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 60, model_for(c, "planner"), extra=xflags)
+    cmd = claude_cmd(c, PROMPTS / "planner.md", REVIEWER_SETTINGS, ["Read", "Glob", "Grep", "LS"], 60, model_for(c, "planner"), extra=xflags, cwd=repo or c["repo"])
     body = f"TICKET:\n\n{ticket_text}\n\n{xnote}"
     if prev: body += f"\n\nPREVIOUS PLAN:\n{json.dumps({k: v for k, v in prev.items() if not k.startswith('_')}, indent=2)}"
     if feedback: body += f"\n\nHUMAN FEEDBACK ON THE PREVIOUS PLAN:\n{feedback}"
@@ -1444,16 +2039,46 @@ def worker_prompt(spec, feedback=None):
 
 ENV_FAILURE_PATTERNS = [r"command not found", r"No such file or directory", r"Could not resolve", r"Could not connect to the Docker daemon",
                         r"Cannot connect to the Docker daemon", r"docker: not found", r"Timed out waiting for the Gradle daemon",
-                        r"Unable to start the daemon process", r"JAVA_HOME is", r"Received status code 5\d\d", r"Connection refused", r"Connection reset"]
+                        r"Unable to start the daemon process", r"JAVA_HOME is", r"Unable to locate a Java Runtime", r"Received status code 5\d\d", r"Connection refused", r"Connection reset"]
+
+# Only what is certainly the sandbox's refusal (messages from srt 0.0.83) is the environment's doing: its proxy turning a host
+# away, a port or socket it will not open, or "not permitted" on a path it does block. What a test can print by itself (a failed
+# DNS lookup, the bare words) stays a code failure, so the worker hears of it.
+SANDBOX_NETWORK_REFUSALS = [r"host is not on the allow list", r"blocked by network allowlist", r"CONNECT tunnel failed, response 403",
+                            r"listen EPERM", r"java\.net\.SocketException: Operation not permitted"]
+REFUSED_PATHS = [r"""(?:^|\s)([^\s:'"/]*/[^:'"]*?|\.[^\s:'"/]+)(?::| \()\s*operation not permitted""",   # tool: /path: Operation not permitted
+                 r"""operation not permitted\b[^'\n]*'([^'\n]+)'(?: -> '([^'\n]+)')?"""]                 # ...Operation not permitted: '/path'
+
+def sandbox_blocks(path, cwd, fs):
+    """Whether a sandbox with these filesystem settings refuses reading or writing the path."""
+    p = os.path.realpath(os.path.join(str(cwd), path))
+    def within(roots): return any(p == r or p.startswith(r + os.sep) for r in roots)
+    if within(fs["denyWrite"]) or any(x.startswith(p + os.sep) for x in fs["denyWrite"]): return True   # or a folder holding one
+    return not within(fs["allowWrite"]) or (within(fs["denyRead"]) and not within(fs["allowRead"]))
+
+def sandbox_refused(out, cwd, fs):
+    """npm's warnings are left out: it warns about files the sandbox kept it from unpacking and carries on."""
+    for line in out.splitlines():
+        if re.match(r"\s*npm warn\b", line, re.I): continue
+        if any(re.search(p, line) for p in SANDBOX_NETWORK_REFUSALS): return True
+        if "operation not permitted" not in line.lower() or len(line) > 4000: continue
+        if any(x and sandbox_blocks(x, cwd, fs) for p in REFUSED_PATHS for m in re.finditer(p, line, re.I) for x in m.groups()): return True
+    return False
 
 def run_gate(cmd, cwd):
     """Run the test or lint command. Returns (status, tail): status in green|red|env."""
     if not cmd: return "green", ""
-    r = subprocess.run(cmd, cwd=cwd, shell=True, text=True, capture_output=True, env=agent_env(cfg()))
+    c = cfg()
+    if isolation(c) == "off":
+        r = subprocess.run(cmd, cwd=cwd, shell=True, text=True, capture_output=True, env=agent_env(c))
+    else:
+        r, why = run_sandboxed(c, cmd, cwd, agent_env(c))
+        if r is None: return "env", f"nothing ran: {why}\n(forge.json \"isolation\": \"off\" runs tests unsandboxed, with your file and network access)"
     out = (r.stdout or "") + "\n" + (r.stderr or "")
     tail = "\n".join(out.strip().splitlines()[-60:])
     if r.returncode == 0: return "green", tail
     if r.returncode == 127 or any(re.search(p, out) for p in ENV_FAILURE_PATTERNS): return "env", tail
+    if isolation(c) != "off" and sandbox_refused(out, cwd, r.box): return "env", tail + "\n(forge: the sandbox refused a file or a host here; see README, Isolation)"
     return "red", tail
 
 def round_log(tid, **rec):
@@ -1467,14 +2092,17 @@ def task_cost(tid, role=None):
 
 SEED_FILES = ["local.properties", ".env.test", "gradle.properties.local"]   # gitignored files a build needs; copied from the main checkout
 
+SEED_LIMIT = 100_000_000   # bytes of one seeded file
+
 def seed_worktree(c, rname, rpath, wt):
     """A fresh worktree lacks the gitignored files the main checkout builds with; copy the known ones (and any forge.json repos[name].seed list)."""
     entry = (c.get("repos") or {}).get(rname) or {}
     names = SEED_FILES + (entry.get("seed", []) if isinstance(entry, dict) else [])
     for n in names:
-        src = Path(rpath) / n
-        if src.exists() and not (Path(wt) / n).exists():
-            shutil.copy2(src, Path(wt) / n); print(f"  seeded {n} into the worktree")
+        if os.path.lexists(Path(wt) / n): continue
+        data = repo_read(rpath, n, SEED_LIMIT)
+        if data is None or len(data) > SEED_LIMIT: continue
+        repo_write(wt, n, data, os.lstat(Path(rpath) / n).st_mode & 0o777); print(f"  seeded {n} into the worktree")
 
 def sdk_env(env):
     """Android SDK location for agents and gates: keep what the shell has, else Android Studio's default, else leave unset."""
@@ -1508,7 +2136,7 @@ def start_worker(c, tid, spec, st):
     else: extra = []   # escalated to a new model: fresh session, feedback goes in the prompt
     others = [(n, pth) for n, pth in repos(c).items() if n != rname]
     xflags = [f for n, pth in others for f in ("--add-dir", pth)]
-    cmd = claude_cmd(c, PROMPTS / "worker.md", WORKER_SETTINGS, allowed_for_worker(c), c["worker_max_turns"], model, list(extra) + xflags)
+    cmd = claude_cmd(c, PROMPTS / "worker.md", WORKER_SETTINGS, allowed_for_worker(c), c["worker_max_turns"], model, list(extra) + xflags, cwd=str(wt))
     xnote = ("\n\nOTHER REPOS, READ-ONLY (Read/Grep only; never run commands against them, never edit them; their state on main is current): " + "; ".join(f"{n} = {pth}" for n, pth in others)) if others else ""
     prompt = worker_prompt(spec, feedback) + f"\n\nTest command: {test_cmd}" + (f"\nLint command: {lint_cmd}" if lint_cmd else "") + xnote
     log = open(task_dir(tid) / "worker.log", "a")
@@ -1527,6 +2155,40 @@ def pid_alive(pid):
     r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
 
+SUMMARY_LIMIT = 100_000   # bytes of a worker's summary forge keeps
+
+def review_diff(args, wt):
+    """git diff for the reviewer and for you. --text: a `* -diff` line in .gitattributes would otherwise turn every file into
+    "Binary files differ"; no textconv or external driver, so what is shown is what is in the file."""
+    r = subprocess.run(["git", "diff", "--text", "--no-textconv", "--no-ext-diff"] + args, cwd=wt, capture_output=True,
+                       encoding="utf-8", errors="replace")
+    # --no-index answers 1 for "they differ", and the caller names a file it cannot show
+    if r.returncode != 0 and "--no-index" not in args: raise RuntimeError(f"git diff failed in {wt}: {r.stderr.strip()[:800]}")
+    return r
+
+def nested_repos(wt):
+    """Folders in a worktree that hold a repository of their own and are not ignored. Sandboxed code can make one: a new
+    folder with a .git inside it. Its own config can name a command that any git entering it runs, as you, and the diff
+    cannot show it. forge commits none and runs nothing in a worktree that has one."""
+    r = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt, capture_output=True)
+    if r.returncode != 0: raise RuntimeError(f"cannot check {wt} for a repository inside it: {r.stderr.decode(errors='replace').strip()[:800]}")
+    return [os.fsdecode(p).rstrip("/") for p in r.stdout.split(b"\0") if p.endswith(b"/")]
+
+def nested_refusal(wt):
+    names = nested_repos(wt)
+    return f"the worktree holds a repository of its own ({reveal_chars(', '.join(names[:5]))}); forge will not diff, test or commit it. Remove it, then reject the task with a reason" if names else None
+
+def refuse_nested(tid, wt):
+    """Stop a task whose worktree holds a nested repository. True if stopped. Nobody has reviewed this round, so what an
+    earlier one left (diff, summary, verdict) is replaced, and `forge approve` waits for a round that runs."""
+    why = nested_refusal(wt)
+    if not why: return False
+    note = f"(forge did not review this round: {why})\n"
+    for name in ("patch.diff", "summary.md"): (task_dir(tid) / name).write_text(note)
+    save(tid, "review.json", {"verdict": "NOT_REVIEWED", "risk": "high", "summary_for_human": why, "findings": []})
+    round_log(tid, round=(load(tid, "state.json") or {}).get("rounds", 0), outcome="nested_repo", why=why[:200])
+    set_state(tid, "failed", reason=why[:300], unseen=True, last_verdict=None); print(f"✗ {tid}: {why}"); return True
+
 def reap(c, tid, spec, st):
     """Worker finished (or died/timed out): capture patch, run reviewer."""
     wt = Path(st["worktree"])
@@ -1535,14 +2197,23 @@ def reap(c, tid, spec, st):
     last = [l for l in log.splitlines() if l.startswith("{") and '"total_cost_usd"' in l]
     if last: ledger_record("worker", st.get("model"), tid, last[-1])
     if sess: st = set_state(tid, st["state"], session_id=sess[-1])
-    diff = sh(["git", "diff", "--", ".", ":(exclude)FORGE_SUMMARY.md"], cwd=wt).stdout
-    untracked = sh(["git", "ls-files", "--others", "--exclude-standard"], cwd=wt).stdout.split()
+    if refuse_nested(tid, wt): return
+    diff = review_diff(["--", ".", ":(exclude)FORGE_SUMMARY.md"], wt).stdout
+    # -z: split on spaces, a file name could hand `git diff --no-index` a path outside the worktree
+    untracked = [f for f in sh(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt).stdout.split("\0") if f]
     for f in untracked:
         if f != "FORGE_SUMMARY.md":
-            diff += sh(["git", "diff", "--no-index", "--", "/dev/null", f], cwd=wt, check=False).stdout
+            r = review_diff(["--no-index", "--", "/dev/null", f], wt)
+            diff += r.stdout
+            if r.returncode not in (0, 1) or r.stderr.strip(): diff += f"\n(forge could not show {f!r}: {r.stderr.strip()[:300] or 'git failed'})\n"
     (task_dir(tid) / "patch.diff").write_text(diff)
-    summary = (wt / "FORGE_SUMMARY.md").read_text() if (wt / "FORGE_SUMMARY.md").exists() else "(worker wrote no summary)"
+    said = repo_read(wt, "FORGE_SUMMARY.md", SUMMARY_LIMIT)
+    if said is None:
+        summary = "(FORGE_SUMMARY.md is not an ordinary file; forge did not read it)" if os.path.lexists(wt / "FORGE_SUMMARY.md") else "(worker wrote no summary)"
+    else: summary = said[:SUMMARY_LIMIT].decode(errors="replace") + ("\n(cut: too long)" if len(said) > SUMMARY_LIMIT else "")
     (task_dir(tid) / "summary.md").write_text(summary)
+    if (load(tid, "state.json") or {}).get("unseen"):   # this round has its own diff and summary again
+        (task_dir(tid) / "review.json").unlink(missing_ok=True); st = set_state(tid, st["state"], unseen=False)
     rnd = {"round": st.get("rounds", 0), "red_round": st.get("red_rounds", 0), "model": st.get("model"), "worker_cost": task_cost(tid, "worker")}
     if not diff.strip():
         kind, detail = no_changes_reason(tid, summary)
@@ -1574,9 +2245,10 @@ def reap(c, tid, spec, st):
             set_state(tid, "needs_human", red_rounds=red, reason="tests_red"); print(f"● {tid}: still red after {red-1} red rounds; waiting for you"); return
         (task_dir(tid) / "feedback.md").write_text(f"Tests are RED. Fix the failure; do not weaken or delete tests. Same model, same session.\n\n{tail}")
         set_state(tid, "queued", red_rounds=red); print(f"↺ {tid}: tests red, back to {st.get('model')} (red round {red}, no escalation)"); return
+    if refuse_nested(tid, wt): return   # the test run could have planted one after the first look
     rmodel, forced_high = reviewer_model(c, st.get("model"))
     set_state(tid, "reviewing"); print(f"⋯ {tid}: gate green, tech-lead review by {rmodel}" + (" (opus work: human review forced)" if forced_high else ""))
-    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed_for_reviewer(c, test_cmd, lint_cmd), 25, rmodel)
+    cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed_for_reviewer(c, test_cmd, lint_cmd), 25, rmodel, cwd=str(wt))
     body = f"MODE REVIEW\n\nSPEC:\n{json.dumps(spec, indent=2)}\n\nWORKER SUMMARY:\n{summary}\n\nTest command: {test_cmd}\nLint command: {lint_cmd or '(none)'}\n\nDIFF:\n{diff[:120000]}"
     r = subprocess.run(cmd, input=body, cwd=wt, text=True, capture_output=True, env=agent_env(c))
     (task_dir(tid) / "reviewer.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
@@ -1783,6 +2455,18 @@ def doctor_check(name):
     def wrap(fn): DOCTOR_CHECKS[name] = fn; return fn
     return wrap
 
+@doctor_check("sandbox")
+def _d_sandbox(c, ctx):
+    if isolation(c) == "off":
+        return [(False, "isolation is off: agents and tests run with your file and network access", 'remove "isolation" from forge.json (the default is "sandbox")')]
+    why = srt_problem()
+    if why: return [(False, "sandbox: " + why, SRT_INSTALL)]
+    v = (subprocess.run(["srt", "--version"], capture_output=True, text=True).stdout or "").strip()
+    hooks = "your git hooks run for forge's commits" if c.get("git_hooks") is True else 'forge\'s git skips repo hooks ("git_hooks": true to run them)'
+    found = re.search(r"\d+\.\d+\.\d+", v); found = found.group(0) if found else v or "version unknown"
+    note = "" if found == SRT_VERSION else f"; warning: forge is tested with {SRT_VERSION} ({SRT_INSTALL})"
+    return [(True, f"sandbox on (srt {found}){note}; {hooks}", "")]
+
 @doctor_check("tools")
 def _d_tools(c, ctx):
     out = []
@@ -1860,7 +2544,7 @@ def run_doctor(c, names, ctx=None, quiet=False):
 
 def cmd_doctor(args):
     """forge doctor [check ...]: environment preflight with a fix per failure. Default: tools, loop, repos (+ android_device, local_server, docker when named)."""
-    c = cfg(); names = [a for a in args if not a.startswith("-")] or ["tools", "account", "loop", "repos"]
+    c = cfg(); names = [a for a in args if not a.startswith("-")] or ["tools", "account", "sandbox", "loop", "repos"]
     ctx = {"base_url": args[args.index("--base-url") + 1]} if "--base-url" in args else {}
     failed, _ = run_doctor(c, names, ctx)
     print("doctor: all good" if not failed else f"doctor: {len(failed)} problem(s) above")
@@ -1928,7 +2612,7 @@ def diagnose(text):
 # ---- the command
 
 def owner_env(c, spec, base_url):
-    env = dict(os.environ); env["BASE_URL"] = base_url; env["FORGE_TASK"] = spec["id"]
+    env = without_git_hardening(dict(os.environ)); env["BASE_URL"] = base_url; env["FORGE_TASK"] = spec["id"]   # your script, your git
     adb = adb_path()
     if adb and str(Path(adb).parent) not in env.get("PATH", ""): env["PATH"] = str(Path(adb).parent) + os.pathsep + env.get("PATH", "")
     return env
@@ -1973,8 +2657,12 @@ def script_order_problems(orun):
     late = [i for i in setup if tests and i > tests[0]]
     return tests[0] if late else None, late
 
-def stats_from_file(path, pattern):
-    try: vals = sorted(float(m) for m in re.findall(pattern, Path(path).read_text()))
+EVIDENCE_LIMIT = 50_000_000   # bytes of one result, log or source file an owner run reads
+
+def stats_from_file(rpath, rel, pattern):
+    text = repo_text(rpath, rel, EVIDENCE_LIMIT)
+    if text is None: return None
+    try: vals = sorted(float(m) for m in re.findall(pattern, text))
     except Exception: return None
     if not vals: return {"n": 0}
     q = lambda f: vals[min(len(vals) - 1, int(round(f * (len(vals) - 1))))]
@@ -2000,7 +2688,7 @@ def locate_test_class(rpath, cls):
     simple = cls.rsplit(".", 1)[-1]
     r = subprocess.run(["grep", "-rl", "--include=*.kt", "--include=*.java", "-E", rf"\bclass {simple}\b", "."], cwd=rpath, capture_output=True, text=True)
     out = []
-    for f in r.stdout.split():
+    for f in r.stdout.splitlines():
         m = re.search(r"/src/([^/]+)/", f)
         out.append((f.lstrip("./"), m.group(1) if m else "?"))
     return out
@@ -2070,8 +2758,8 @@ def apply_owner_fixes(orun, fixes):
 
 def test_class_facts(rpath, path):
     """package, fully-qualified name, annotations on the class, from a Kotlin/Java test source."""
-    try: txt = (Path(rpath) / path).read_text()
-    except Exception: return {}
+    txt = repo_text(rpath, path, EVIDENCE_LIMIT)
+    if txt is None: return {}
     pkg = re.search(r"^\s*package\s+([\w.]+)", txt, re.M); pkg = pkg.group(1) if pkg else ""
     m = re.search(r"((?:^\s*@[\w.]+(?:\([^)]*\))?\s*\n)*)\s*(?:public\s+|internal\s+)?class\s+(\w+)", txt, re.M)
     anns = re.findall(r"@([\w.]+)", m.group(1)) if m else []
@@ -2089,7 +2777,7 @@ def build_exclusions(rpath):
     """notAnnotation set by the build script, and the Gradle property that lifts it, if any."""
     out = {}
     for b in Path(rpath).glob("*/build.gradle.kts"):
-        txt = b.read_text()
+        txt = repo_text(rpath, b.relative_to(rpath), EVIDENCE_LIMIT) or ""
         m = re.search(r'testInstrumentationRunnerArguments\["notAnnotation"\]\s*=\s*"([\w.]+)"', txt)
         if m:
             out["notAnnotation"] = m.group(1)
@@ -2166,13 +2854,16 @@ def cmd_owner(args):
         print(f"resuming from step {start}; keeping evidence of steps {sorted(per_step)}")
     else:
         shutil.rmtree(ev_dir, ignore_errors=True); ev_dir.mkdir()
+    def evidence(): return [os.path.relpath(p, rpath) for g in orun.get("evidence", []) for p in _glob.glob(str(Path(rpath) / g), recursive=True)]
     def snapshot(i):
-        files = [p for g in orun.get("evidence", []) for p in _glob.glob(str(Path(rpath) / g), recursive=True)]
-        per_step[i] = parse_junit(files)
-        d = ev_dir / f"step-{i}"; d.mkdir(exist_ok=True)
-        for p in files:
-            try: shutil.copy(p, d / Path(p).name)
-            except Exception: pass
+        """Copy this step's evidence out of the checkout, and judge the copies."""
+        d = ev_dir / f"step-{i}"; shutil.rmtree(d, ignore_errors=True); d.mkdir()
+        for n, rel in enumerate(evidence()):
+            data = repo_read(rpath, rel, EVIDENCE_LIMIT)
+            if data is None: continue
+            name = Path(rel).name
+            (d / (f"{n}-{name}" if (d / name).exists() else name)).write_bytes(data)
+        per_step[i] = parse_junit([str(x) for x in d.glob("*.xml")])
     for i, step in enumerate(orun.get("steps", []), 1):
         if i < start: continue
         if "note" in step: continue
@@ -2184,15 +2875,12 @@ def cmd_owner(args):
             if ans: observations.append((i, q, ans))
             continue
         if "stats" in step:
-            sp = step["stats"]; res = stats_from_file(Path(rpath) / sp["file"], sp["pattern"])
+            sp = step["stats"]; res = stats_from_file(rpath, sp["file"], sp["pattern"])
             stats_out.append((sp.get("name") or sp["file"], res)); print(f"[{i}] {sp.get('name') or sp['file']}: {res}"); continue
         cmd = step["run"].replace("{BASE_URL}", base_url)
         if dry: print(f"[{i}] would run: {cmd}"); continue
         if step.get("expect_tests"):
-            for g in orun.get("evidence", []):   # stale XML from a previous run must not count as this step's evidence
-                for p in _glob.glob(str(Path(rpath) / g), recursive=True):
-                    try: os.remove(p)
-                    except Exception: pass
+            for rel in evidence(): repo_unlink(rpath, rel)   # stale XML from a previous run must not count as this step's evidence
         rc, text = run_step_logged(cmd, rpath, env, log, step.get("ignore_exit", False))
         outputs.append(text)
         if step.get("expect_tests"):
@@ -2227,7 +2915,7 @@ def cmd_owner(args):
     final_ms = media_session_dump() if final_lc else ""
     if final_ms: (ev_dir / "media_session-final.txt").write_text(scrub(c, final_ms))
     app_pkg = None
-    try: app_pkg = re.search(r'applicationId\s*=\s*"([\w.]+)"', (Path(rpath) / "app" / "build.gradle.kts").read_text()).group(1)
+    try: app_pkg = re.search(r'applicationId\s*=\s*"([\w.]+)"', repo_text(rpath, "app/build.gradle.kts") or "").group(1)
     except Exception: pass
     lines = [f"# owner run {tid}", f"when: {now()}  repo: {rname}  base_url: {base_url}  result: {'PASS' if ok else 'FAIL'}", ""]
     if observations: lines += ["## what the owner observed"] + [f"- step {i}: {q[:80]} → {a}" for i, q, a in observations] + [""]
@@ -2362,14 +3050,21 @@ def restore_files(rp, rel_files):
     """Put the files back as committed; remove those that were never committed."""
     for f in rel_files:
         sh(["git", "reset", "-q", "HEAD", "--", f], cwd=rp, check=False)
-        if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: (rp / f).unlink(missing_ok=True)
+        if sh(["git", "checkout", "-q", "HEAD", "--", f], cwd=rp, check=False).returncode != 0: repo_unlink(rp, f)
+
+REVIEW_LIMIT = 10_000_000   # bytes of one published file
 
 def review_files(c, rp, rel_files, again, show=None):
     """Show the changed files as they will be published (hidden content made visible), and show=(title, text) beside them, and
     ask. Anything but yes, Ctrl-C included, puts the repo back as it was and stops: nothing is committed or pushed."""
     yes = False
     try:
-        for title, text in [(f, (rp / f).read_text(errors="replace")) for f in sorted(rel_files)] + ([show] if show else []):
+        files = []
+        for f in sorted(rel_files):
+            data = repo_read(rp, f, REVIEW_LIMIT)
+            if data is None or len(data) > REVIEW_LIMIT: die(f"not merged: forge cannot show you all of {f}, so it publishes nothing. {again}")
+            files.append((f, data.decode(errors="replace")))
+        for title, text in files + ([show] if show else []):
             print(f"\n----- {title} -----\n{reveal(text)}")
             if hidden_parts(text): print(f"!! {title} holds hidden content, marked above as <U+...>, [HTML COMMENT: ...] or [HIDDEN MARKDOWN: ...]")
         yes = input(f"\nmerge these {len(rel_files)} file(s) into {c['base_branch']}? [y/N] ").strip().lower() in ("y", "yes")
@@ -2403,7 +3098,7 @@ def publish_files(c, rpath, key, branch, rel_files, subject, body, retry=None, s
         sh(["git", "branch", "-q", "-D", branch], cwd=rp, check=False)
         if unchanged: return None
         die(f"the commit failed, so nothing was published: {(r.stderr or r.stdout).strip()[-300:]}\nFix it, then {retry}.")
-    push = sh(["git", "push", "-u", "origin", branch], cwd=rp, check=False, env=git_env(c))
+    push = push_branch(c, rp, branch)
     if push.returncode != 0: die(f"push of {branch} failed: {push.stderr.strip()[-300:]}")
     pr = sh(["gh", "pr", "create", "--title", subject, "--body", body, "--head", branch, "--base", c["base_branch"]], cwd=rp, check=False)
     pr_url = next((l.strip() for l in (pr.stdout + pr.stderr).splitlines() if l.strip().startswith("http")), None)
@@ -2445,18 +3140,18 @@ def _write_audit(c, key, rpath, **review):
     rel_dir = Path("docs") / "forge" / str(key); out = Path(rpath) / rel_dir
     if (out / "audit.md").exists() and not sh(["git", "status", "--porcelain", str(rel_dir)], cwd=rpath, check=False).stdout.strip():
         print(f"audit already committed at {rel_dir}"); return None
-    out.mkdir(parents=True, exist_ok=True)
     audit_md = render_audit(c, key)
-    (out / "audit.md").write_text(plain_links(audit_md))
-    try: (out / "plan.json").write_text(plan_for_repo(c, key))
-    except Exception: pass
+    repo_write(rpath, rel_dir / "audit.md", plain_links(audit_md).encode())
+    try: plan = plan_for_repo(c, key)
+    except Exception: plan = None
+    if plan is not None: repo_write(rpath, rel_dir / "plan.json", plan.encode())
     for t, s, st in all_tasks():
         if s.get("jira") == key and (task_dir(t) / "owner-run.md").exists():
-            (out / f"owner-run-{t.split('--', 1)[-1]}.md").write_text(publishable(c, (task_dir(t) / "owner-run.md").read_text()))
+            repo_write(rpath, rel_dir / f"owner-run-{t.split('--', 1)[-1]}.md", publishable(c, (task_dir(t) / "owner-run.md").read_text()).encode())
     tut = str((out / "tutorial.md").relative_to(rpath))   # a leftover from an earlier, unpublished run must not ship:
-    if sh(["git", "checkout", "-q", "HEAD", "--", tut], cwd=rpath, check=False).returncode != 0: (out / "tutorial.md").unlink(missing_ok=True)
+    if sh(["git", "checkout", "-q", "HEAD", "--", tut], cwd=rpath, check=False).returncode != 0: repo_unlink(rpath, tut)
     if c.get("tutorial", True): write_tutorial(c, key, rpath, audit_md)
-    files = [str(p.relative_to(rpath)) for p in out.rglob("*") if p.is_file()]
+    files = [str(p.relative_to(rpath)) for p in out.rglob("*") if p.is_file() and not p.is_symlink()]
     pre = commit_prefix(c, key, rpath)
     return publish_files(c, rpath, key, f"forge/{key}-audit", files, f"{pre} audit: what forge did on this ticket", f"Audit log rendered by forge at ticket close: refinement, plan, every subtask's rounds, verdicts, rejects, PRs and owner runs. docs/{rel_dir.relative_to('docs')}/audit.md is the human-readable part" + ("; tutorial.md explains the ticket in plain words." if (out / "tutorial.md").exists() else "."), **review)
 
@@ -2489,7 +3184,7 @@ def write_tutorial(c, key, rpath, audit_md):
         except (Exception, SystemExit): plan = "(no plan.json)"
         body = f"AUDIT:\n{audit_md}\n\nPLAN:\n{plan}\n\nDIFF:\n{ticket_diff(c, key)}"
         cmd = claude_cmd(c, PROMPTS / "tutorial.md", REVIEWER_SETTINGS, [], 5, model,
-                         extra=["--tools", "", "--strict-mcp-config"])   # it gets everything on stdin: no tools, no MCP servers
+                         extra=["--tools", "", "--strict-mcp-config"], cwd=rpath)   # it gets everything on stdin: no tools, no MCP servers
         r = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=agent_env(c), timeout=TUTORIAL_TIMEOUT_S)
         raw = (r.stdout or "") + "\n--- stderr ---\n" + (r.stderr or "")
         ledger_record("tutorial", model, key, r.stdout)
@@ -2502,8 +3197,7 @@ def write_tutorial(c, key, rpath, audit_md):
     log.write_text(f"tutorial for {key} ({model}): {why or 'ok'}\n{raw}")
     if why:
         print(f"  tutorial skipped ({why}); see {log}", flush=True); return None
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(publishable(c, text) + "\n")
+    repo_write(rpath, dest.relative_to(rpath), (publishable(c, text) + "\n").encode())
     return dest
 
 def cmd_tutorial(args):
@@ -2516,8 +3210,8 @@ def cmd_tutorial(args):
     cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
     if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
     sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))
-    audit = Path(rpath) / "docs" / "forge" / str(key) / "audit.md"
-    dest = write_tutorial(c, key, rpath, audit.read_text() if audit.exists() else render_audit(c, key))
+    audit = repo_text(rpath, Path("docs") / "forge" / str(key) / "audit.md")
+    dest = write_tutorial(c, key, rpath, render_audit(c, key) if audit is None else audit)
     if not dest: die(f"no tutorial for {key}; the reason is in the newest logs/tutorial-{key}-*.log")
     pre = commit_prefix(c, key, rpath)
     url = publish_files(c, rpath, key, f"forge/{key}-tutorial", [str(dest.relative_to(rpath))], f"{pre} tutorial: this ticket in plain words", "Plain-language tutorial regenerated by forge tutorial from the audit, the plan and the merged diffs.")
@@ -2552,6 +3246,7 @@ def status_note(tid, spec, st, by_id):
 
 def cmd_status(args):
     c = cfg(); rows = all_tasks(); counts = {}
+    if isolation(c) == "off": print('WARNING: isolation is off: agents and tests run with your file and network access (forge.json "isolation")')
     order = plan_order(c)
     def key(row):
         tid, spec, _ = row; k = spec.get("ticket") or tid.split("--")[0]
@@ -2630,21 +3325,24 @@ def cmd_review(args):
     if not tid: print("nothing waiting for you"); return
     spec = load(tid, "spec.json"); rv = load(tid, "review.json") or {}; st = load(tid, "state.json")
     if not spec or not st: die(f"no task {tid} (forge status lists them)")
-    print(f"=== {tid}  [{st['state']}]  branch {st.get('branch')}  risk {rv.get('risk')}  verdict {rv.get('verdict')}")
-    print(f"GOAL: {spec['goal']}\n")
-    print("REVIEWER:\n  " + (rv.get("summary_for_human") or "").replace("\n", "\n  "))
-    for f in rv.get("findings", []): print(f"  - [{f['severity']}] {f.get('file')}:{f.get('line')} {f['issue']}")
-    print("\nWORKER SUMMARY:\n" + (task_dir(tid) / "summary.md").read_text())
+    # reveal_chars: agents wrote what follows, and a terminal control code could erase or conceal the lines you review
+    show = lambda text: print(reveal_chars(text))
+    show(f"=== {tid}  [{st['state']}]  branch {st.get('branch')}  risk {rv.get('risk')}  verdict {rv.get('verdict')}")
+    show(f"GOAL: {spec['goal']}\n")
+    show("REVIEWER:\n  " + (rv.get("summary_for_human") or "").replace("\n", "\n  "))
+    for f in rv.get("findings", []): show(f"  - [{f['severity']}] {f.get('file')}:{f.get('line')} {f['issue']}")
+    show("\nWORKER SUMMARY:\n" + (task_dir(tid) / "summary.md").read_text())
     p = task_dir(tid) / "patch.diff"
     print(f"\nDIFF: {p}  ({sum(1 for l in p.read_text().splitlines() if l.startswith(('+','-')))} +/- lines)")
-    if "--diff" in args or "-d" in args: print(p.read_text())
+    if "--diff" in args or "-d" in args: show(p.read_text())
     if st["state"] in HUMAN_STATES and not st.get("review_started"):
         set_state(tid, st["state"], review_started=now())
     if "--open" in args or "-o" in args:
         ed = cfg().get("editor", "code")
         if shutil.which(ed.split()[0]):
             # worktree has uncommitted changes only, so the editor's Source Control view IS the review diff
-            subprocess.Popen(shlex.split(ed) + ["-n", st["worktree"], str(task_dir(tid) / "summary.md"), str(task_dir(tid) / "review.json")])
+            subprocess.Popen(shlex.split(ed) + ["-n", st["worktree"], str(task_dir(tid) / "summary.md"), str(task_dir(tid) / "review.json")],
+                             env=without_git_hardening(dict(os.environ)))   # your editor: your git, hooks and all
             print(f"opened in {ed}: worktree (see Source Control for the diff), summary, review")
         else: print(f"editor '{ed}' not on PATH; set \"editor\" in forge.json")
     if "--no-prompt" in args or not sys.stdin.isatty():
@@ -2657,7 +3355,7 @@ def review_prompt(tid, patch, args):
     while True:
         a = input(f"\n[{tid}]  m merge (approve, PR, squash-merge)  |  p approve + PR  |  c approve, commit only  |  r reject  |  d diff  |  n next waiting  |  q quit  > ").strip().lower()
         if a in ("q", ""): return
-        if a == "d": print(patch.read_text()); continue
+        if a == "d": print(reveal_chars(patch.read_text())); continue
         if a == "n":
             nxt = pick_next()
             if not nxt or nxt == tid: print("nothing else waiting"); continue
@@ -2692,6 +3390,10 @@ def cmd_approve(args):
         print(f"{tid} marked done by owner (no forge commit; your own PR carries it)"); return
     if st["state"] not in HUMAN_STATES | {"reviewing"}: die(f"{tid} is {st['state']}, not awaiting approval")
     wt = Path(st["worktree"])
+    if st.get("unseen"):
+        die(f'{tid}: nobody has reviewed this round ({st.get("reason")}). Run it again: forge reject {tid} --tag defect "..."')
+    why = nested_refusal(wt)   # the test run and the reviewer wrote in this worktree after the diff was taken
+    if why: die(f"{tid}: {why}")
     goal = spec["goal"].strip()
     if "-m" in args: subject, body_txt = args[args.index("-m") + 1], goal
     else:
@@ -2709,7 +3411,7 @@ def cmd_approve(args):
     commit = ["git"] + git_id_flags(c) + ["commit", "-q", "-m", subject, "-m", body_txt] + shlex.split(c.get("signoff_commit_flags", ""))
     sh(commit, cwd=wt)   # author/committer/signing = forge.json identity if set, else your git config; nothing else is added
     out = f"committed {st['branch']}"
-    push = sh(["git", "push", "-u", "origin", st["branch"]], cwd=wt, check=False, env=git_env(c))
+    push = push_branch(c, wt, st["branch"])
     pushed = push.returncode == 0
     out += " + pushed" if pushed else f"\n(push failed, commit is local: {push.stderr.strip().splitlines()[-1] if push.stderr.strip() else 'no remote?'})"
     pr_url = None; merged = False
@@ -2901,7 +3603,7 @@ close KEY --superseded-by NEW --reason "..."
   "rm": "forge rm <id>\nDelete a task nothing came out of (queued, failed, owner): stops its worker if running, removes worktree and branch, deletes the task. Approved or needs_human tasks are refused; reject or approve those.",
   "discover": "forge discover <decisions.md> --project NAME | answer NAME\nProduct-team pass over a decisions document: questions first, then backlog, ADRs, tests and costs. Optional; see README.",
   "backlog": "forge backlog render|show|resolve|approve NAME\nResolve walks challenger findings into decisions; approve creates the issues, tickets/ and CLAUDE.md.",
-  "init": "forge init\nChecks claude and git, writes the worker settings and guard hook.",
+  "init": "forge init\nChecks claude and git, writes the worker settings and guard hook. Agents and the test gate run sandboxed unless forge.json sets isolation to off (README, Isolation).",
   "login": "forge login [--email ADDR] [--force]\nSigns forge in to the Claude account its agents use (workers, tech lead, planner, refiner, gate). Forge keeps that login in its own config directory (forge.json claude_home, default <forge>/account), separate from your own claude login, so the account you use in your shell or editor never changes which account forge bills. Switching: forge logout, then forge login. forge's own data (tasks, plans, logs, audits) is independent of the login.",
   "logout": "forge logout\nSigns forge out of its Claude account; your own claude login is untouched.",
   "whoami": "forge whoami\nWhich Claude login forge's agents are using right now.",
@@ -2912,7 +3614,7 @@ Owner steps planned before this existed have no script: it prints their prose st
 Before running anything it checks the script against the repo: every test class a check names must exist, live in a source set forge knows how to run (test, androidTest), have a step that runs that source set marked expect_tests, and an evidence glob that covers its XML. Where the plan got that wrong it proposes the amendments (add the instrumented step, mark expect_tests, retarget the check, add the glob), applies them to this task on your yes, and records that it did.
 --from N resumes at step N keeping the evidence of earlier steps, so a failed device leg is rerun without the unit suite. --base-url overrides the server address (default http://127.0.0.1:8080 over adb reverse). --dry-run prints the commands without running.""",
   "doctor": """forge doctor [check ...] [--base-url URL]
-Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
+Checks the environment and prints a fix for each failure. Default checks: tools (claude, git, gh), sandbox (srt installed; warns when isolation is off; says whether git hooks run), loop (is forge loop running), repos (paths exist, on the base branch, clean). Named extras: android_device (adb found, exactly one device authorised), local_server (health answers from this machine; adb reverse in place for a localhost base URL), docker. Owner steps run the checks their plan names before anything else.""",
   "audit": "At forge ticket close, forge renders docs/forge/<key>/audit.md (refinement, plan, every subtask's models, rounds, verdicts, rejects, false accepts, PRs, owner runs, notional cost), plan.json, owner-run summaries and tutorial.md (the ticket in plain words; see forge help tutorial) into the code repo, shows each file and the closing comment and asks merge? [y/N]; only on y it commits them as you on forge/<key>-audit, opens the PR, squash-merges it and lists it in the closing comment (otherwise nothing is published and the issue stays open). With no files to show it still asks before posting the closing comment. Secrets are masked and links and images become plain text. Set \"audit\": false in forge.json to turn it off; that also skips the tutorial.",
   "tutorial": """forge tutorial <key>
 Regenerates docs/forge/<key>/tutorial.md, shows it, asks merge? [y/N], and on y publishes it as you on forge/<key>-tutorial (PR, squash-merge), for tickets closed before tutorials existed or a tutorial you want redone. The repo must be on the base branch.
