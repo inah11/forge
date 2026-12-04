@@ -101,7 +101,8 @@ class FlagsTest(LockdownCase):
         self.assertNotIn("disableClaudeAiConnectors", json.loads(flag(cmd, "--settings")))
         self.assertEqual(flag(cmd, "--tools"), "Read,Glob,Grep,LS")   # nothing else is relaxed
         self.assertEqual(flag(cmd, "--setting-sources"), "user")
-        with mock.patch.object(self.forge, "srt_problem", lambda: ""):
+        version = subprocess.CompletedProcess([], 0, self.forge.SRT_VERSION, "")   # srt itself need not be installed
+        with mock.patch.object(self.forge, "srt_problem", lambda: ""), mock.patch.object(self.forge.subprocess, "run", return_value=version):
             checks = self.forge.DOCTOR_CHECKS["sandbox"](self.c, {})
         self.assertTrue(any(ok and "warning: agent_mcp" in what for ok, what, _ in checks), checks)
         self.assertTrue(all(ok for ok, _, _ in checks), checks)
