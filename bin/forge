@@ -2216,6 +2216,38 @@ def refuse_nested(tid, wt):
     round_log(tid, round=(load(tid, "state.json") or {}).get("rounds", 0), outcome="nested_repo", why=why[:200])
     set_state(tid, "failed", reason=why[:300], unseen=True, last_verdict=None); print(f"✗ {tid}: {why}"); return True
 
+def commit_snapshot(wt):
+    """What `forge approve` would commit in this worktree now: where HEAD is, and the tree `git add -A` makes, built in a
+    scratch index so nothing is staged. None if git cannot say, which approve treats as changed."""
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(d) / "index")}
+        def git(*a): return sh(["git", *a], cwd=wt, env=env).stdout.strip()
+        try:
+            git("read-tree", "HEAD"); git("add", "-A")
+            git("rm", "-q", "--cached", "--ignore-unmatch", "--", "FORGE_SUMMARY.md")   # approve deletes it first
+            return {"head": git("rev-parse", "HEAD"), "ref": git("rev-parse", "--symbolic-full-name", "HEAD"), "tree": git("write-tree")}
+        except RuntimeError: return None
+
+def worktree_diff(wt):
+    diff = review_diff(["--", ".", ":(exclude)FORGE_SUMMARY.md"], wt).stdout
+    # -z: split on spaces, a file name could hand `git diff --no-index` a path outside the worktree
+    untracked = [f for f in sh(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt).stdout.split("\0") if f]
+    for f in untracked:
+        if f != "FORGE_SUMMARY.md":
+            r = review_diff(["--no-index", "--", "/dev/null", f], wt)
+            diff += r.stdout
+            if r.returncode not in (0, 1) or r.stderr.strip(): diff += f"\n(forge could not show {f!r}: {r.stderr.strip()[:300] or 'git failed'})\n"
+    return diff
+
+def save_diff(tid, wt):
+    """Write patch.diff and record what it showed, the only thing `forge approve` will commit. Nothing is recorded if the
+    files changed while the diff was being made."""
+    before = commit_snapshot(wt)
+    diff = worktree_diff(wt)
+    (task_dir(tid) / "patch.diff").write_text(diff)
+    set_state(tid, load(tid, "state.json")["state"], reviewed=before if before == commit_snapshot(wt) else None)
+    return diff
+
 def reap(c, tid, spec, st):
     """Worker finished (or died/timed out): capture patch, run reviewer."""
     wt = Path(st["worktree"])
@@ -2225,15 +2257,8 @@ def reap(c, tid, spec, st):
     if last: ledger_record("worker", st.get("model"), tid, last[-1])
     if sess: st = set_state(tid, st["state"], session_id=sess[-1])
     if refuse_nested(tid, wt): return
-    diff = review_diff(["--", ".", ":(exclude)FORGE_SUMMARY.md"], wt).stdout
-    # -z: split on spaces, a file name could hand `git diff --no-index` a path outside the worktree
-    untracked = [f for f in sh(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt).stdout.split("\0") if f]
-    for f in untracked:
-        if f != "FORGE_SUMMARY.md":
-            r = review_diff(["--no-index", "--", "/dev/null", f], wt)
-            diff += r.stdout
-            if r.returncode not in (0, 1) or r.stderr.strip(): diff += f"\n(forge could not show {f!r}: {r.stderr.strip()[:300] or 'git failed'})\n"
-    (task_dir(tid) / "patch.diff").write_text(diff)
+    set_state(tid, st["state"], refreshed=None)
+    diff = save_diff(tid, wt)
     said = repo_read(wt, "FORGE_SUMMARY.md", SUMMARY_LIMIT)
     if said is None:
         summary = "(FORGE_SUMMARY.md is not an ordinary file; forge did not read it)" if os.path.lexists(wt / "FORGE_SUMMARY.md") else "(worker wrote no summary)"
@@ -2260,6 +2285,8 @@ def reap(c, tid, spec, st):
     if gate == "green" and lint_cmd:
         gate, tail = run_gate(lint_cmd, wt); gate = "lint_red" if gate == "red" else gate
     (task_dir(tid) / "gate.log").write_text(f"test: {test_cmd}\nlint: {lint_cmd}\nresult: {gate}\n\n{tail}")
+    if refuse_nested(tid, wt): return   # the test run could have planted one after the first look
+    diff = save_diff(tid, wt)   # again: what the test run wrote is part of what approve would commit, so you see it
     if gate == "env":
         round_log(tid, **rnd, gate="env", outcome="env_failure")
         set_state(tid, "failed", reason="environment failure running tests; see gate.log"); print(f"✗ {tid}: environment failure (not counted); fix and `forge reject {tid} --tag env \"retry\"`"); return
@@ -2272,7 +2299,6 @@ def reap(c, tid, spec, st):
             set_state(tid, "needs_human", red_rounds=red, reason="tests_red"); print(f"● {tid}: still red after {red-1} red rounds; waiting for you"); return
         (task_dir(tid) / "feedback.md").write_text(f"Tests are RED. Fix the failure; do not weaken or delete tests. Same model, same session.\n\n{tail}")
         set_state(tid, "queued", red_rounds=red); print(f"↺ {tid}: tests red, back to {st.get('model')} (red round {red}, no escalation)"); return
-    if refuse_nested(tid, wt): return   # the test run could have planted one after the first look
     rmodel, forced_high = reviewer_model(c, st.get("model"))
     set_state(tid, "reviewing"); print(f"⋯ {tid}: gate green, tech-lead review by {rmodel}" + (" (opus work: human review forced)" if forced_high else ""))
     cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed_for_reviewer(c, test_cmd, lint_cmd), 25, rmodel, cwd=str(wt))
@@ -3358,6 +3384,10 @@ def cmd_review(args):
     if not spec or not st: die(f"no task {tid} (forge status lists them)")
     # reveal_chars: agents wrote what follows, and a terminal control code could erase or conceal the lines you review
     show = lambda text: print(reveal_chars(text))
+    if "--refresh" in args:
+        args = [a for a in args if a != "--refresh"] + ["--diff"]   # you are accepting a new diff, so it is shown
+        refresh_diff(tid, st); st = load(tid, "state.json")
+    if st.get("refreshed"): show("NOTE: the worktree changed after the reviewer looked; its verdict and findings below are about the earlier diff.")
     show(f"=== {tid}  [{st['state']}]  branch {st.get('branch')}  risk {rv.get('risk')}  verdict {rv.get('verdict')}")
     show(f"GOAL: {spec['goal']}\n")
     show("REVIEWER:\n  " + (rv.get("summary_for_human") or "").replace("\n", "\n  "))
@@ -3379,6 +3409,18 @@ def cmd_review(args):
     if "--no-prompt" in args or not sys.stdin.isatty():
         print(f"\n→ forge approve {tid} [-m \"msg\"] [--pr|--merge]    |    forge reject {tid} --tag defect|spec|style|env \"reason\""); return
     review_prompt(tid, p, args)
+
+def refresh_diff(tid, st):
+    """`forge review --refresh`: take the diff again from the worktree as it is now, so that it is what approve commits."""
+    if st["state"] not in HUMAN_STATES | {"reviewing"}: die(f"{tid} is {st['state']}, not awaiting approval")
+    if st.get("unseen"): die(f'{tid}: nobody has reviewed this round ({st.get("reason")}). Run it again: forge reject {tid} --tag defect "..."')
+    wt = Path(st["worktree"])
+    why = nested_refusal(wt)
+    if why: die(f"{tid}: {why}")
+    old = (task_dir(tid) / "patch.diff").read_text()
+    changed = save_diff(tid, wt) != old or load(tid, "state.json")["reviewed"] != st.get("reviewed")
+    if not load(tid, "state.json")["reviewed"]: die(f"{tid}: the worktree is still changing, or git cannot read part of it; forge cannot record what you would approve")
+    if changed and st.get("reviewed"): set_state(tid, st["state"], refreshed=True, last_verdict=None)   # a reject is no false accept now
 
 def review_prompt(tid, patch, args):
     """Stay here until the task is decided or the human leaves. One key per action; nothing runs without it."""
@@ -3425,6 +3467,9 @@ def cmd_approve(args):
         die(f'{tid}: nobody has reviewed this round ({st.get("reason")}). Run it again: forge reject {tid} --tag defect "..."')
     why = nested_refusal(wt)   # the test run and the reviewer wrote in this worktree after the diff was taken
     if why: die(f"{tid}: {why}")
+    reviewed = st.get("reviewed")
+    changed = f"{tid}: the worktree is not what the saved diff showed; nothing committed. See what it holds now and record it: forge review {tid} --refresh"
+    if not reviewed or commit_snapshot(wt) != reviewed: die(changed)
     goal = spec["goal"].strip()
     if "-m" in args: subject, body_txt = args[args.index("-m") + 1], goal
     else:
@@ -3436,6 +3481,8 @@ def cmd_approve(args):
     msg = subject
     (wt / "FORGE_SUMMARY.md").unlink(missing_ok=True)
     sh(["git", "add", "-A"], cwd=wt)
+    if sh(["git", "write-tree"], cwd=wt).stdout.strip() != reviewed["tree"]:   # changed since the check above
+        sh(["git", "reset", "-q"], cwd=wt); die(changed)
     ok, rn, re_ = check_identity(c, wt)
     if identity(c) and not ok and "--trust-git-config" not in args:
         print(f"note: repo resolves to {rn} <{re_}>; committing as forge.json identity {identity(c).get('name')} <{identity(c).get('email')}> instead")
@@ -3608,15 +3655,16 @@ Do not start it before you have checked the repo column after plan approve.""",
   "run": "forge run\nOne tick by hand: exactly what the loop would do now, once.",
   "status": """forge status [--all] [--legend] [--digest]
 Tasks grouped by ticket in plan order with a note per row (what it waits for, or what you do). Closed tickets collapse to one line; --all expands them. Ends with next: the one thing to do now. --legend explains the columns. --digest also posts a summary to Slack.""",
-  "review": """forge review [id] [--open] [--diff] [--no-prompt]
+  "review": """forge review [id] [--open] [--diff] [--no-prompt] [--refresh]
 Shows the next task waiting for you (or the one named): tech-lead verdict, risk, findings, worker summary, then waits at a prompt.
   m  approve, commit as you, push, open the PR and squash-merge (= forge approve <id> --merge)
   p  approve, push and open the PR only           c  approve and commit only
   r  reject: asks for the tag and the reason      d  print the diff here
   n  move to the next task waiting               q  leave (nothing happens)
+--refresh takes the diff again from the worktree as it is now (after your own edit, say) and shows it, so approve can commit it; the reviewer does not run again.
 After m/p/c it offers the next waiting task. --open also opens the worktree, summary and review in your editor. --no-prompt prints the commands and exits (for scripts).""",
   "approve": """forge approve <id> [-m msg] [--pr | --merge]
-Commits the worktree as you (identity from forge.json), with the ticket key in the subject. --pr pushes and opens a PR; --merge also squash-merges, deletes the branch and pulls main. For an owner step it just records done.
+Commits the worktree as you (identity from forge.json), only if it still holds what the saved diff showed (else: forge review <id> --refresh), with the ticket key in the subject. --pr pushes and opens a PR; --merge also squash-merges, deletes the branch and pulls main. For an owner step it just records done.
 Forced-high risk (opus worker reviewed by sonnet) means read the diff yourself first.""",
   "reject": """forge reject <id> --tag defect|spec|style|env "reason" [--repo NAME]
 Sends the task back. defect = code wrong (false accept if the tech lead had approved); spec = plan wrong; style; env = not the worker's fault, re-queued without counting. The reason goes to the worker as feedback.

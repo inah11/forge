@@ -49,6 +49,8 @@ forge approve 3--app-room-database --merge
 ```
 Commits as you, pushes, opens the PR, squash-merges, deletes the branch, pulls main.
 
+Approve commits only what the saved diff showed. If the worktree changed since (your own edit too), it refuses: `forge review <id> --refresh` shows the diff as it is now, then approve. The tech lead does not look again.
+
 Reject with a tag so the outcomes table stays honest:
 ```
 forge reject 3--app-room-database --tag defect "what is wrong"
