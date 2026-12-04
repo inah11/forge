@@ -88,8 +88,8 @@ Agents act on text other people write, and the test gate runs code agents have e
 | forge's test and lint gate | Anthropic's sandbox runtime, `srt` |
 
 Inside the sandbox:
-- Your home folder (SSH keys, tokens, browser data) is unreadable, and so are forge's own folder and Claude login wherever they are, except the task's worktree, its git history, forge's sandbox home and what you list in `allow_read`. The agent's Read tool is limited to its working folders the same way.
-- Writes go only to the worktree and one sandbox home inside forge, which holds the npm, Gradle and Android caches. Agents share `sandbox/home`. Each gate run gets a new home of its own (also its `HOME`), holding only your `copy` and `files` entries, which agents cannot read or write and which is removed afterwards, so an init script or `.npmrc` left by an agent or an earlier run cannot decide a result. The price: every gate run downloads dependencies again, from the listed domains.
+- Your home folder (SSH keys, tokens, browser data) is unreadable, and so are forge's own folder and Claude login wherever they are, except the task's worktree, its git history, the task's sandbox home and what you list in `allow_read`. The agent's Read tool is limited to its working folders the same way.
+- Writes go to the worktree and a sandbox home inside forge, which holds the npm, Gradle and Android caches. Each task has a home of its own (`sandbox/t/`), shared by its worker and its tech-lead review, which other tasks can neither read nor write; it is removed once the task's worktree is gone (`forge clean`). So each task downloads its dependencies again, and `copy` entries are copied for each. Roles without a task use `sandbox/home`. `"shared_home": true` puts every task back in that one home: faster, but what one task leaves there can run in another, and `forge status` and `forge doctor` warn about it. Claude Code's temporary folder is not part of this and is still shared (issue 38). Each gate run gets a new home of its own (also its `HOME`), holding only your `copy` and `files` entries, which agents cannot read or write and which is removed afterwards, so an init script or `.npmrc` left by an agent or an earlier run cannot decide a result. The price: every gate run downloads dependencies again, from the listed domains.
 - The working folder's `.git` and each submodule's are not writable, so tests cannot plant hooks or point git elsewhere, and a sandbox home cannot be removed or replaced from inside. Which git history a worktree may read comes from forge's repo list, never from files in the worktree.
 - No network except the domains you list.
 - The tool cache folders, a plain git config and `sandbox.env` are set for sandboxed commands only (agents' commands get them through `CLAUDE_ENV_FILE`). Claude Code and `srt` themselves run unsandboxed and are not pointed at anything a sandbox can write.
@@ -120,7 +120,7 @@ Inside the sandbox:
 
 `install.sh` offers to install `srt`; `forge doctor` checks it is there and warns about a version other than the tested one.
 
-forge refuses to open to a sandbox any folder that holds your home folder, forge's Claude login or forge's own folder, so keep forge outside the repos it works on. A wrong type in `sandbox`, such as a string where a list belongs, stops forge. If something in `sandbox/home` is locked so that forge cannot clear it, forge stops and says what to remove.
+forge refuses to open to a sandbox any folder that holds your home folder, forge's Claude login or forge's own folder, so keep forge outside the repos it works on. A wrong type in `sandbox`, such as a string where a list belongs, stops forge. If something in `sandbox/` is locked so that forge cannot clear it, forge stops and says what to remove.
 
 **forge.json.** `isolation` is `"sandbox"` (default) or `"off"`; `off` runs everything with your file and network access, and `forge status` and `forge doctor` warn about it. (`"user"`, a separate macOS user, is not available yet.) The `sandbox` keys, all optional:
 
@@ -133,6 +133,7 @@ forge refuses to open to a sandbox any folder that holds your home folder, forge
 | `env` | variables for agents' commands and the gate (a `~` that starts a path is expanded, here and in `files`) |
 | `copy` | `{"source": "path in sandbox home"}` (source absolute or `~`): copied fresh for each gate run; in the agents' home, whatever is missing is added, however deep, each file whole or not at all, and what is there is kept |
 | `files` | `{"path in sandbox home": "text"}`: written there |
+| `shared_home` | `true` gives every task the same sandbox home, keeping its download caches (default `false`; warned about) |
 
 An npm project:
 ```json

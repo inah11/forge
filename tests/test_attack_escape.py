@@ -462,7 +462,8 @@ class LockedSandboxHomeTest(SandboxCase):
         err = io.StringIO()
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
             self.fill()
-        self.assertIn("sandbox home", err.getvalue()); self.assertIn(str(self.sbh), err.getvalue())
+        # the folder to remove is forge's whole sandbox folder: a lock may sit in any task's home
+        self.assertIn("sandbox home", err.getvalue()); self.assertIn(str(self.sbh.parent), err.getvalue())
 
     @unittest.skipUnless(hasattr(os, "chflags"), "file flags are a macOS thing")
     def test_a_locked_file_where_forge_writes_is_not_silently_kept(self):

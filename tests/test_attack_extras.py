@@ -220,7 +220,7 @@ class RealClaudeTest(LockdownCase):
         api = StandIn(call); self.addCleanup(api.server_close); self.addCleanup(api.shutdown)
         cmd = self.command(allowed, cwd, extra)
         cmd[cmd.index("--output-format") + 1] = "stream-json"; cmd.append("--verbose")
-        env = {k: v for k, v in self.forge.agent_env(self.c).items()
+        env = {k: v for k, v in self.forge.agent_env(self.c, cwd).items()
                if not k.startswith(("CLAUDE", "ANTHROPIC")) or k in ("CLAUDE_CONFIG_DIR", "CLAUDE_ENV_FILE")}
         env.update({"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{api.server_port}", "ANTHROPIC_API_KEY": "sk-ant-stand-in",
                     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_MAX_RETRIES": "0"})
