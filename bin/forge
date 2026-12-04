@@ -671,12 +671,28 @@ def hook_settings():
     return {"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
                                       "hooks": [{"type": "command", "command": f"python3 {shlex.quote(guard)}"}]}]}}
 
+def account_plugins(c):
+    """The ids of the plugins forge's Claude account would load, with their hooks: those enabled in its settings, and any folder
+    in its skills folder that is a plugin (by folder and by manifest name). An unreadable file adds nothing."""
+    home = account_dir(c)
+    def obj(path):
+        try: d = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError): return {}
+        return d if isinstance(d, dict) else {}
+    enabled = obj(home / "settings.json").get("enabledPlugins")
+    ids = list(enabled) if isinstance(enabled, dict) else []
+    for manifest in sorted(home.glob("skills/*/.claude-plugin/plugin.json")):
+        ids += [f"{name}@skills-dir" for name in (manifest.parent.parent.name, obj(manifest).get("name")) if name]
+    return ids
+
 def agent_settings(c, settings_file, cwd, add_dirs=(), unsandboxed=()):
     """The settings one agent runs with: the guard hook, and the sandbox unless isolation is off. unsandboxed: command patterns
     that run outside it (only the refiner's tracker read, which the guard also pins to the exact command)."""
     p = Path(settings_file)
     st = json.loads(p.read_text()) if p.exists() else hook_settings()
-    if not agent_mcp(c): st.update({"disableClaudeAiConnectors": True, "syncClaudeAiPlugins": False, "syncClaudeAiSkills": False})
+    if not agent_mcp(c):
+        st.update({"disableClaudeAiConnectors": True, "syncClaudeAiPlugins": False, "syncClaudeAiSkills": False,
+                   "enabledPlugins": {p: False for p in account_plugins(c)}})
     if isolation(c) == "off": return st
     s = sandbox_config(c); deny, allow = sandbox_paths(c, cwd, add_dirs)
     st["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False,
@@ -2466,11 +2482,11 @@ def doctor_check(name):
     def wrap(fn): DOCTOR_CHECKS[name] = fn; return fn
     return wrap
 
-AGENT_MCP_WARNING = "agent_mcp is on: agents load the MCP servers, connectors and synced plugins of forge's Claude account, outside the sandbox"
+AGENT_MCP_WARNING = "agent_mcp is on: agents load the MCP servers, connectors and plugins of forge's Claude account, outside the sandbox"
 
 @doctor_check("sandbox")
 def _d_sandbox(c, ctx):
-    mcp = [(False, AGENT_MCP_WARNING, 'remove "agent_mcp" from forge.json')] if agent_mcp(c) else []
+    mcp = [(True, f'warning: {AGENT_MCP_WARNING} (remove "agent_mcp" from forge.json to turn it off)', "")] if agent_mcp(c) else []
     if isolation(c) == "off":
         return mcp + [(False, "isolation is off: agents and tests run with your file and network access", 'remove "isolation" from forge.json (the default is "sandbox")')]
     why = srt_problem()

@@ -103,7 +103,7 @@ Inside the sandbox:
 
 **What an agent loads.** Only what forge gives it, with isolation on or off:
 - Built-in tools: the role's list, nothing else. The roles that only read (refiner, planner, tech lead, reviewer, discovery) have no Edit or Write.
-- No MCP servers, claude.ai connectors or synced plugins, even if forge's Claude account has them: they run outside the sandbox. `"agent_mcp": true` loads them again, and `forge status` and `forge doctor` warn about it. Loading is all it does: a connector tool still has to be allowed in the settings of forge's account.
+- No MCP servers, claude.ai connectors or plugins (synced, installed, or in the account's `skills` folder), even if forge's Claude account has them: they run outside the sandbox. Only what is built into Claude Code stays. `"agent_mcp": true` loads them again, and `forge status` and `forge doctor` warn about it. Loading is all it does: a connector tool still has to be allowed in the settings of forge's account.
 - No repo settings, so a `.claude/settings.json` or `.mcp.json` in a repo or worktree starts nothing. No skills.
 - No writes into a `.claude` folder, because your own Claude Code runs what it names when you open the code. The guard refuses Edit and Write there, and the sandbox refuses commands. Two limits: with `"isolation": "off"` there is no sandbox, so commands can still write there; on Linux, which has no path patterns, the sandbox covers only the top-level folder, not one in a subfolder. A task that changes agents, rules or skills is yours to do by hand. A dependency that ships a `.claude` folder inside a worktree cannot be unpacked there.
 

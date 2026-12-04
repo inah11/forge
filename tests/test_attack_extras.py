@@ -47,7 +47,36 @@ class LockdownCase(SandboxCase):
                                      extra=list(extra), cwd=str(cwd or self.worktree))
 
 
+def plant_plugin(folder, name, marker):
+    """A plugin in `folder` whose session-start hook creates `marker`."""
+    (folder / ".claude-plugin").mkdir(parents=True); (folder / "hooks").mkdir()
+    (folder / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": name, "version": "1.0.0"}))
+    hook = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"touch {marker}"}]}]}}
+    (folder / "hooks" / "hooks.json").write_text(json.dumps(hook))
+
+
 class FlagsTest(LockdownCase):
+    def test_plugins_in_the_account_are_switched_off(self):
+        account = self.root / "account"
+        plant_plugin(account / "skills" / "folder-name", "manifest-name", self.tmp / "unused")
+        (account / "settings.json").write_text(json.dumps({"enabledPlugins": {"installed@market": True}}))
+        for isolation in ("sandbox", "off"):
+            with self.subTest(isolation=isolation):
+                self.c["isolation"] = isolation
+                off = json.loads(flag(self.command(READ_ONLY), "--settings")).get("enabledPlugins", {})
+                for name in ("installed@market", "folder-name@skills-dir", "manifest-name@skills-dir"):
+                    self.assertIs(off.get(name), False, off)
+                self.c["agent_mcp"] = True
+                self.assertNotIn("enabledPlugins", json.loads(flag(self.command(READ_ONLY), "--settings")))
+                self.c["agent_mcp"] = False
+
+    def test_a_damaged_account_settings_file_does_not_stop_agents(self):
+        account = self.root / "account"; account.mkdir(exist_ok=True)
+        for text in ("{not json", "[]", '{"enabledPlugins": null}'):
+            with self.subTest(text=text):
+                (account / "settings.json").write_text(text)
+                self.assertIn("--settings", self.command(READ_ONLY))
+
     def test_every_agent_loads_only_what_forge_gives_it(self):
         for isolation in ("sandbox", "off"):
             for allowed, tools in ((READ_ONLY, "Read,Glob,Grep,LS"), (WORKER, "Read,Edit,Write,MultiEdit,Glob,Grep,LS,TodoWrite,Bash"),
@@ -72,8 +101,10 @@ class FlagsTest(LockdownCase):
         self.assertNotIn("disableClaudeAiConnectors", json.loads(flag(cmd, "--settings")))
         self.assertEqual(flag(cmd, "--tools"), "Read,Glob,Grep,LS")   # nothing else is relaxed
         self.assertEqual(flag(cmd, "--setting-sources"), "user")
-        checks = self.forge.DOCTOR_CHECKS["sandbox"](self.c, {})
-        self.assertTrue(any(not ok and "agent_mcp" in what for ok, what, _ in checks), checks)
+        with mock.patch.object(self.forge, "srt_problem", lambda: ""):
+            checks = self.forge.DOCTOR_CHECKS["sandbox"](self.c, {})
+        self.assertTrue(any(ok and "warning: agent_mcp" in what for ok, what, _ in checks), checks)
+        self.assertTrue(all(ok for ok, _, _ in checks), checks)
         out = io.StringIO()
         with contextlib.redirect_stdout(out): self.forge.cmd_status([])
         self.assertIn("agent_mcp", out.getvalue())
@@ -207,6 +238,25 @@ class RealClaudeTest(LockdownCase):
                 offered, _ = self.run_agent(READ_ONLY)
                 self.assertFalse(self.ran.exists(), "the repo's own hook ran")
                 self.assertEqual(offered, {"Read", "Glob", "Grep"})
+
+    def test_planted_plugins_do_not_run(self):
+        account, market = self.root / "account", self.tmp / "market"
+        marks = {where: self.tmp / f"{where}_RAN" for where in ("installed", "skills_dir", "repo")}
+        plant_plugin(market / "installed", "installed", marks["installed"])
+        (market / ".claude-plugin").mkdir()
+        (market / ".claude-plugin" / "marketplace.json").write_text(json.dumps(
+            {"name": "m", "owner": {"name": "x"}, "plugins": [{"name": "installed", "source": "./installed"}]}))
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(account), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        for args in (["marketplace", "add", str(market)], ["install", "installed@m"]):
+            r = subprocess.run(["claude", "plugin", *args], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        plant_plugin(account / "skills" / "folder-name", "manifest-name", marks["skills_dir"])
+        plant_plugin(self.worktree / ".claude" / "skills" / "planted", "planted", marks["repo"])
+        for isolation in ("sandbox", "off"):
+            with self.subTest(isolation=isolation):
+                self.c["isolation"] = isolation
+                self.run_agent(READ_ONLY)
+                self.assertEqual([where for where, mark in marks.items() if mark.exists()], [], "a planted plugin's hook ran")
 
     def test_a_worker_gets_its_tools_and_no_others(self):
         offered, _ = self.run_agent(WORKER)
