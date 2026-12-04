@@ -512,8 +512,8 @@ def no_write(cwd, home=None):
     file) and each submodule's, because forge's own git, unsandboxed, trusts what they hold; any .claude folder, because your
     own Claude Code runs what its settings name; and KEEP in the sandbox home."""
     work = _real(cwd)
-    # Claude Code and srt protect the top-level .claude settings themselves; these cover subfolders. macOS only: no patterns on Linux.
-    claude = [f"{work}/**/.claude", f"{work}/**/.claude/**"] if sys.platform == "darwin" else []
+    # The top-level folder by name: srt on its own protects only its commands and agents. Subfolders need patterns: macOS only.
+    claude = [f"{work}/.claude"] + ([f"{work}/**/.claude", f"{work}/**/.claude/**"] if sys.platform == "darwin" else [])
     return [str(Path(work) / ".git")] + submodule_pointers(work) + claude + [str((home or sandbox_home()) / KEEP)]
 
 # ---- files in a repository checkout. Sandboxed code writes there (a worktree; the main checkout, where the gate runs at ticket

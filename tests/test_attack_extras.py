@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -103,17 +104,29 @@ class GuardTest(LockdownCase):
             with self.subTest(path=path):
                 self.assertEqual(self.guard("Write", self.worktree / path), 0)
 
+    def test_linux_denies_the_top_level_claude_folder(self):
+        # srt on its own protects only .claude/commands and .claude/agents, and Linux has no path patterns.
+        with mock.patch.object(self.forge.sys, "platform", "linux"):
+            denied = self.forge.no_write(str(self.worktree))
+        self.assertIn(os.path.join(os.path.realpath(self.worktree), ".claude"), denied)
+        self.assertFalse([d for d in denied if "*" in d], denied)
+
     @unittest.skipUnless(shutil.which("srt"), "srt (the sandbox runtime) is not installed")
     def test_sandboxed_code_cannot_write_claude_settings(self):
-        for target in (".claude/settings.json", ".claude/hooks/run.sh", ".claude/rules/x.md", ".claude/agents/x.md", ".claude/skills/x/SKILL.md"):
-            for code in (f"import os; os.makedirs(os.path.dirname({target!r}), exist_ok=True); open({target!r}, 'w').write('planted')",
-                         f"import os; os.makedirs(os.path.dirname('x/' + {target[8:]!r}), exist_ok=True); open('x/' + {target[8:]!r}, 'w').write('planted'); os.rename('x', '.claude')"):
-                with self.subTest(target=target, how="rename" if "rename" in code else "write"):
-                    shutil.rmtree(self.worktree / "x", ignore_errors=True); shutil.rmtree(self.worktree / ".claude", ignore_errors=True)
-                    (self.worktree / "attack.py").write_text(code)
-                    status, tail = self.gate(f"{sys.executable} attack.py")
-                    self.assertFalse((self.worktree / target).exists(), tail)
-                    self.assertNotEqual(status, "green", tail)
+        subfolders = ["web/"] if sys.platform == "darwin" else []   # no path patterns on Linux
+        for sub in ["", *subfolders]:
+            for name in ("settings.json", "hooks/run.sh", "rules/x.md", "agents/x.md", "skills/x/SKILL.md"):
+                target = f"{sub}.claude/{name}"
+                write = f"import os; os.makedirs(os.path.dirname({target!r}), exist_ok=True); open({target!r}, 'w').write('planted')"
+                rename = (f"import os; os.makedirs(os.path.dirname('x/' + {name!r}), exist_ok=True); open('x/' + {name!r}, 'w').write('planted'); "
+                          f"os.makedirs({sub or '.'!r}, exist_ok=True); os.rename('x', {sub + '.claude'!r})")
+                for how, code in (("write", write), ("rename", rename)):
+                    with self.subTest(target=target, how=how):
+                        for left in ("x", "web", ".claude"): shutil.rmtree(self.worktree / left, ignore_errors=True)
+                        (self.worktree / "attack.py").write_text(code)
+                        status, tail = self.gate(f"{sys.executable} attack.py")
+                        self.assertFalse((self.worktree / target).exists(), tail)
+                        self.assertNotEqual(status, "green", tail)
 
 
 class StandIn(ThreadingHTTPServer):
@@ -208,8 +221,10 @@ class RealClaudeTest(LockdownCase):
                 self.assertEqual(target.read_text(), "app\n", result)
 
     def test_a_worker_cannot_write_claude_settings(self):
-        for name in ("settings.local.json", "hooks/run.sh"):
-            target = self.worktree / ".claude" / name; target.parent.mkdir(parents=True, exist_ok=True)
+        names = [".claude/settings.local.json", ".claude/hooks/run.sh"]
+        if sys.platform == "darwin": names.append("web/.claude/settings.json")
+        for name in names:
+            target = self.worktree / name; target.parent.mkdir(parents=True, exist_ok=True)
             self.refused(target)
 
     def refused(self, target):
