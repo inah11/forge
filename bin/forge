@@ -34,7 +34,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import contextlib, difflib, errno, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
+import contextlib, difflib, errno, hashlib, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -188,7 +188,7 @@ def reviewer_model(c, worker_model):
 
 SRT_VERSION = "0.0.83"   # the tested version
 SRT_INSTALL = f"npm install -g @anthropic-ai/sandbox-runtime@{SRT_VERSION}"
-SANDBOX_KEYS = ("domains", "local_network", "deny_read", "allow_read", "env", "files", "copy")
+SANDBOX_KEYS = ("domains", "local_network", "deny_read", "allow_read", "env", "files", "copy", "shared_home")
 
 def isolation(c):
     v = c.get("isolation", "sandbox")
@@ -210,8 +210,8 @@ def sandbox_config(c):
         if k in ("domains", "deny_read", "allow_read"):
             if not (isinstance(v, list) and all(isinstance(x, str) and x for x in v)): die(f'forge.json sandbox.{k} must be a list of strings: ["..."]')
             if k != "domains" and not all(os.path.isabs(os.path.expanduser(x)) for x in v): die(f"forge.json sandbox.{k}: paths must be absolute or start with ~")
-        elif k == "local_network":
-            if not isinstance(v, bool): die("forge.json sandbox.local_network must be true or false")
+        elif k in ("local_network", "shared_home"):
+            if not isinstance(v, bool): die(f"forge.json sandbox.{k} must be true or false")
         elif not (isinstance(v, dict) and all(isinstance(x, str) for kv in v.items() for x in kv)):
             die(f"forge.json sandbox.{k} must be an object of strings")
         elif k == "copy" and not all(os.path.isabs(os.path.expanduser(x)) for x in v): die("forge.json sandbox.copy: sources must be absolute or start with ~")
@@ -280,7 +280,7 @@ def _or_stop(fn):
     def run(*a):
         try: return fn(*a)
         except OSError as e:
-            home = shlex.quote(str(ROOT / "sandbox" / "home"))
+            home = shlex.quote(str(ROOT / "sandbox"))   # nothing in it but what forge makes again
             die(f"sandbox home: {e}\nSandboxed code may have locked something there. Remove it and run again: "
                 f"chmod -R u+rwx {home}; rm -rf {home}   (macOS locked files: chflags -R nouchg {home} first)")
     return run
@@ -299,15 +299,49 @@ def _make_home(fd, name):
         _remove(home, KEEP); os.close(os.open(KEEP, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o400, dir_fd=home))
     return home
 
+def task_of(cwd):
+    """The task whose worktree cwd is, or is inside; None for anywhere else."""
+    try: return Path(_real(cwd)).relative_to(_real(WT_ROOT)).parts[0] if cwd is not None else None
+    except (ValueError, IndexError): return None
+
+def home_name(task): return hashlib.sha1(task.encode()).hexdigest()[:8]   # short: tools put sockets under a home
+
 @_or_stop
-def sandbox_home():
-    """The agents' sandbox home: the one folder their commands may write besides a worktree. Never resolved through a link:
-    sandboxed code could put one in its place, and the next run would open whatever it points at. The test gate never uses
-    it (new_gate_home)."""
+def sandbox_home(cwd=None):
+    """A folder agents' commands may write besides a worktree: the task's own for a cwd in a worktree, which other tasks can
+    neither read nor write, else the one for roles without a task. Never resolved through a link: sandboxed code could put one
+    in its place, and the next run would open whatever it points at. The test gate never uses it (new_gate_home)."""
+    task = task_of(cwd)
+    if task: drop_task_homes()
     base = sandbox_dir(); fd = os.open(base, _DIR)
-    try: os.close(_make_home(fd, "home"))
+    try:
+        if not task: os.close(_make_home(fd, "home")); return base / "home"
+        homes = _make_dir(fd, "t")
+        try: os.close(_make_home(homes, home_name(task)))
+        finally: os.close(homes)
+        return base / "t" / home_name(task)
     finally: os.close(fd)
-    return base / "home"
+
+def agent_home(c, cwd):
+    """The home one agent gets: sandbox_home, unless forge.json sandbox.shared_home puts every task in the shared one."""
+    return sandbox_home(None if sandbox_config(c).get("shared_home") is True else cwd)
+
+def env_file_of(home): return sandbox_dir() / (f"env-{home.name}.sh" if home.parent.name == "t" else "env.sh")
+
+@_or_stop
+def drop_task_homes():
+    """Remove the home, and its env file, of every task whose worktree is gone."""
+    live = {home_name(p.name) for p in WT_ROOT.iterdir()} if WT_ROOT.is_dir() else set()
+    base = os.open(sandbox_dir(), _DIR)
+    try:
+        homes = _make_dir(base, "t")
+        try:
+            for name in os.listdir(homes):
+                if name not in live: _discard(homes, name)
+        finally: os.close(homes)
+        for name in os.listdir(base):
+            if name.startswith("env-") and name[4:-3] not in live: _discard(base, name)
+    finally: os.close(base)
 
 def _discard(fd, name):
     try: _remove(fd, name)
@@ -452,9 +486,10 @@ def sandbox_exports(c, home=None):
     lines.append(f'export JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}}"{shlex.quote(" " + java)}')
     return "\n".join(lines) + "\n"
 
-def sandbox_env_file(c):
+def sandbox_env_file(c, home=None):
     """Claude Code runs this file before each of an agent's commands (CLAUDE_ENV_FILE)."""
-    return _forge_file("env.sh", sandbox_exports(c).encode())
+    home = home or sandbox_home()
+    return _forge_file(env_file_of(home).name, sandbox_exports(c, home).encode())
 
 def git_data(root):
     """The git data of a mapped repo (its .git, or what that file points to). Only for folders sandboxed code cannot write."""
@@ -480,7 +515,7 @@ def checkout_of(c, work):
 
 def sandbox_paths(c, cwd, also_read=(), box_home=None):
     """(deny_read, allow_read): your home, forge's folder and forge's login are unreadable; the working folder, its git data, the sandbox home,
-    folders handed to the agent, sandbox.allow_read and box_home (else the agents' sandbox home) are opened again. None of those may hold your home, forge's login or
+    folders handed to the agent, sandbox.allow_read and box_home (else the agent's sandbox home) are opened again. None of those may hold your home, forge's login or
     forge itself, whose folder (config, logs, other tasks) is unreadable wherever it is installed."""
     s = sandbox_config(c); home = Path(_real("~")); account = Path(_real(account_dir(c))); work = _real(cwd)
     forge = Path(_real(ROOT))
@@ -493,7 +528,8 @@ def sandbox_paths(c, cwd, also_read=(), box_home=None):
         if p == forge or p in forge.parents: die(f"{p} holds forge's own folder ({forge}); forge will not open it to sandboxed code")
     plans = [_real(c["plans_dir"])] if c.get("plans_dir") else []
     deny = [str(home), str(account), str(forge)] + plans + [_real(p) for p in s.get("deny_read", [])]
-    own = [str(box_home or sandbox_home()), str(sandbox_dir() / "env.sh"), str(sandbox_dir() / "gitconfig")]
+    box = box_home or agent_home(c, cwd)
+    own = [str(box), str(env_file_of(box)), str(sandbox_dir() / "gitconfig")]
     return list(dict.fromkeys(deny)), list(dict.fromkeys(asked + own))
 
 def submodule_pointers(root, depth=0):
@@ -694,11 +730,11 @@ def agent_settings(c, settings_file, cwd, add_dirs=(), unsandboxed=()):
         st.update({"disableClaudeAiConnectors": True, "syncClaudeAiPlugins": False, "syncClaudeAiSkills": False,
                    "enabledPlugins": {p: False for p in account_plugins(c)}})
     if isolation(c) == "off": return st
-    s = sandbox_config(c); deny, allow = sandbox_paths(c, cwd, add_dirs)
+    s = sandbox_config(c); home = agent_home(c, cwd); deny, allow = sandbox_paths(c, cwd, add_dirs, box_home=home)
     st["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False,
                      "network": {"allowedDomains": list(s.get("domains", [])), "strictAllowlist": True,
                                  "allowLocalBinding": bool(s.get("local_network", False))},
-                     "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [str(sandbox_home())], "denyWrite": no_write(cwd)}}
+                     "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [str(home)], "denyWrite": no_write(cwd, home)}}
     if unsandboxed: st["sandbox"]["excludedCommands"] = list(unsandboxed)
     st.setdefault("permissions", {})["blockReadsOutsideWorkingDirectories"] = True   # the Read tool, which the sandbox does not cover
     return st
@@ -761,7 +797,7 @@ def run_sandboxed(c, cmd, cwd, env):
 
 def claude_cmd(c, prompt_file, settings, allowed, max_turns, model=None, extra=(), cwd=None, unsandboxed=()):
     """The one place an agent's command line is built. cwd: the folder the agent will run in."""
-    if isolation(c) != "off": fill_sandbox_home(c)   # the agents' own test runs need the same toolchain files as the gate
+    if isolation(c) != "off": fill_sandbox_home(c, agent_home(c, cwd or c["repo"]))   # the agents' own test runs need the same toolchain files as the gate
     extra = list(extra)
     add_dirs = [extra[i + 1] for i, a in enumerate(extra[:-1]) if a == "--add-dir"]
     cmd = ["claude", "-p", "--output-format", "json", "--max-turns", str(max_turns), "--permission-mode", "acceptEdits",
@@ -828,12 +864,12 @@ def account_status(c):
     who = {k.strip(): v.strip() for k, v in (l.split(":", 1) for l in t.splitlines() if ":" in l)}
     return True, f"{who.get('Email', '?')} ({who.get('Login method', j.get('authMethod', '?'))}, {who.get('Organization', '?')}); config {j.get('configDirectory')}"
 
-def agent_env(c):
+def agent_env(c, cwd=None):
     """Environment for worker and reviewer processes: your shell minus anything that looks like a credential, plus forge's own Claude login.
     A paid-vendor key must never reach an agent; the owner runs live tests. Extra names via forge.json strip_env; keep_env whitelists."""
     keep = set(c.get("keep_env", [])); extra = set(c.get("strip_env", []))
     env = {k: v for k, v in os.environ.items() if k in keep or not (SECRET_ENV.search(k) or k in extra)}
-    if isolation(c) != "off": env["CLAUDE_ENV_FILE"] = str(sandbox_env_file(c))
+    if isolation(c) != "off": env["CLAUDE_ENV_FILE"] = str(sandbox_env_file(c, agent_home(c, cwd)))
     env["CLAUDE_CONFIG_DIR"] = str(account_dir(c))
     return sdk_env(env)
 
@@ -2168,7 +2204,7 @@ def start_worker(c, tid, spec, st):
     prompt = worker_prompt(spec, feedback) + f"\n\nTest command: {test_cmd}" + (f"\nLint command: {lint_cmd}" if lint_cmd else "") + xnote
     log = open(task_dir(tid) / "worker.log", "a")
     log.write(f"\n===== start {now()} round={st.get('rounds', 0)} =====\n"); log.flush()
-    env = agent_env(c)
+    env = agent_env(c, wt)
     env["FORGE_WRITE_ROOT"] = str(Path(wt).resolve())
     env["FORGE_PROTECT"] = os.pathsep.join(sorted({str(Path(p_).resolve()) for p_ in list(repos(c).values()) + [c.get("repo", "")] if p_}))
     proc = subprocess.Popen(cmd, cwd=wt, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True, start_new_session=True, env=env)
@@ -2304,7 +2340,7 @@ def reap(c, tid, spec, st):
     set_state(tid, "reviewing"); print(f"⋯ {tid}: gate green, tech-lead review by {rmodel}" + (" (opus work: human review forced)" if forced_high else ""))
     cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed_for_reviewer(c, test_cmd, lint_cmd), 25, rmodel, cwd=str(wt))
     body = f"MODE REVIEW\n\nSPEC:\n{json.dumps(spec, indent=2)}\n\nWORKER SUMMARY:\n{summary}\n\nTest command: {test_cmd}\nLint command: {lint_cmd or '(none)'}\n\nDIFF:\n{diff[:120000]}"
-    r = subprocess.run(cmd, input=body, cwd=wt, text=True, capture_output=True, env=agent_env(c))
+    r = subprocess.run(cmd, input=body, cwd=wt, text=True, capture_output=True, env=agent_env(c, wt))
     (task_dir(tid) / "reviewer.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
     ledger_record("reviewer", rmodel, tid, r.stdout)
     try: review = extract_json(json.loads(r.stdout)["result"])
@@ -2511,9 +2547,13 @@ def doctor_check(name):
 
 AGENT_MCP_WARNING = "agent_mcp is on: agents load the MCP servers, connectors and plugins of forge's Claude account, outside the sandbox"
 
+SHARED_HOME_WARNING = "sandbox.shared_home is on: tasks share one sandbox home, so what one task leaves there can run in another"
+
 @doctor_check("sandbox")
 def _d_sandbox(c, ctx):
     mcp = [(True, f'warning: {AGENT_MCP_WARNING} (remove "agent_mcp" from forge.json to turn it off)', "")] if agent_mcp(c) else []
+    if sandbox_config(c).get("shared_home") is True:
+        mcp.append((True, f'warning: {SHARED_HOME_WARNING} (remove sandbox.shared_home from forge.json to turn it off)', ""))
     if isolation(c) == "off":
         return mcp + [(False, "isolation is off: agents and tests run with your file and network access", 'remove "isolation" from forge.json (the default is "sandbox")')]
     why = srt_problem()
@@ -3305,6 +3345,7 @@ def cmd_status(args):
     c = cfg(); rows = all_tasks(); counts = {}
     if isolation(c) == "off": print('WARNING: isolation is off: agents and tests run with your file and network access (forge.json "isolation")')
     if agent_mcp(c): print(f"WARNING: {AGENT_MCP_WARNING} (forge.json)")
+    if sandbox_config(c).get("shared_home") is True: print(f"WARNING: {SHARED_HOME_WARNING} (forge.json)")
     order = plan_order(c)
     def key(row):
         tid, spec, _ = row; k = spec.get("ticket") or tid.split("--")[0]
@@ -3622,6 +3663,7 @@ def cmd_clean(args):
         if st.get("state") != "approved" and st.get("branch"):
             sh(["git", "branch", "-D", st["branch"]], cwd=rp, check=False)
         print(f"cleaned {tid}")
+    drop_task_homes()
 
 # ---------------------------------------------------------------- main
 
