@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """PreToolUse hook: agents may edit and test inside their own worktree, never commit/push/merge, never touch .git,
-never write outside FORGE_WRITE_ROOT, never run commands against a repo's main checkout (FORGE_PROTECT).
+never write outside FORGE_WRITE_ROOT or into a .claude folder, never run commands against a repo's main checkout (FORGE_PROTECT).
 FORGE_BASH_ONLY (a regex): every Bash command must match it completely; set for the refiner, whose only command is the tracker read.
 Exit 2 = block (message on stderr is shown to the agent)."""
 import json, os, re, sys
@@ -40,6 +40,10 @@ def main():
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         path = inp.get("file_path", "") or inp.get("notebook_path", "")
         if "/.git/" in path or path.endswith("/.git") or "/.forge/" in path: block("cannot write inside .git or .forge.")
+        # your own Claude Code runs what a .claude folder names; judged by the name as given and by where links lead
+        names = [os.path.normpath(path), os.path.realpath(path)] if path else []
+        if root: names = [os.path.relpath(n, root) if n.startswith(root + os.sep) else n for n in names]
+        if any(".claude" in n.lower().split(os.sep) for n in names): block("cannot write inside a .claude folder (Claude Code settings, hooks, agents, rules). Leave it unchanged and say in your summary what you would have changed.")
         if root and path and not under(path, root):
             block(f"writes are confined to your worktree {root}; {path} is outside it. If the change belongs in another repo, stop and write NO_CHANGES: wrong-repo: <name> as the first line of FORGE_SUMMARY.md.")
     sys.exit(0)

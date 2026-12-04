@@ -196,6 +196,9 @@ def isolation(c):
     if v == "user": die('isolation "user" (a separate macOS user) is not available yet; use "sandbox" (the default) or "off"')
     die(f'forge.json isolation must be "sandbox" (the default) or "off", not {v!r}')
 
+def agent_mcp(c):
+    return c.get("agent_mcp") is True   # anything else keeps MCP servers out
+
 def sandbox_config(c):
     """forge.json sandbox, checked: a missing bracket or a wrong type stops instead of opening something."""
     raw = c.get("sandbox", {})
@@ -506,9 +509,12 @@ def submodule_pointers(root, depth=0):
 
 def no_write(cwd, home=None):
     """What sandboxed code may not write inside the folders it otherwise may: the working folder's .git (a folder or a pointer
-    file) and each submodule's, because forge's own git, unsandboxed, trusts what they hold; and KEEP in the sandbox home."""
+    file) and each submodule's, because forge's own git, unsandboxed, trusts what they hold; any .claude folder, because your
+    own Claude Code runs what its settings name; and KEEP in the sandbox home."""
     work = _real(cwd)
-    return [str(Path(work) / ".git")] + submodule_pointers(work) + [str((home or sandbox_home()) / KEEP)]
+    # The top-level folder by name: srt on its own protects only its commands and agents. Subfolders need patterns: macOS only.
+    claude = [f"{work}/.claude"] + ([f"{work}/**/.claude", f"{work}/**/.claude/**"] if sys.platform == "darwin" else [])
+    return [str(Path(work) / ".git")] + submodule_pointers(work) + claude + [str((home or sandbox_home()) / KEEP)]
 
 # ---- files in a repository checkout. Sandboxed code writes there (a worktree; the main checkout, where the gate runs at ticket
 # close) and forge reads and writes there unsandboxed: no link on the way is followed, and only ordinary files are used.
@@ -665,11 +671,28 @@ def hook_settings():
     return {"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
                                       "hooks": [{"type": "command", "command": f"python3 {shlex.quote(guard)}"}]}]}}
 
+def account_plugins(c):
+    """The ids of the plugins forge's Claude account would load, with their hooks: those enabled in its settings, and any folder
+    in its skills folder that is a plugin (by folder and by manifest name). An unreadable file adds nothing."""
+    home = account_dir(c)
+    def obj(path):
+        try: d = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError): return {}
+        return d if isinstance(d, dict) else {}
+    enabled = obj(home / "settings.json").get("enabledPlugins")
+    ids = list(enabled) if isinstance(enabled, dict) else []
+    for manifest in sorted(home.glob("skills/*/.claude-plugin/plugin.json")):
+        ids += [f"{name}@skills-dir" for name in (manifest.parent.parent.name, obj(manifest).get("name")) if name]
+    return ids
+
 def agent_settings(c, settings_file, cwd, add_dirs=(), unsandboxed=()):
     """The settings one agent runs with: the guard hook, and the sandbox unless isolation is off. unsandboxed: command patterns
     that run outside it (only the refiner's tracker read, which the guard also pins to the exact command)."""
     p = Path(settings_file)
     st = json.loads(p.read_text()) if p.exists() else hook_settings()
+    if not agent_mcp(c):
+        st.update({"disableClaudeAiConnectors": True, "syncClaudeAiPlugins": False, "syncClaudeAiSkills": False,
+                   "enabledPlugins": {p: False for p in account_plugins(c)}})
     if isolation(c) == "off": return st
     s = sandbox_config(c); deny, allow = sandbox_paths(c, cwd, add_dirs)
     st["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False,
@@ -744,11 +767,15 @@ def claude_cmd(c, prompt_file, settings, allowed, max_turns, model=None, extra=(
     cmd = ["claude", "-p", "--output-format", "json", "--max-turns", str(max_turns), "--permission-mode", "acceptEdits",
            "--settings", json.dumps(agent_settings(c, settings, cwd or c["repo"], add_dirs, unsandboxed)),
            "--allowedTools", ",".join(allowed)]
-    if isolation(c) != "off": cmd += ["--setting-sources", "user"]   # a repo's own settings must not loosen the sandbox
+    # An agent loads only what forge gives it. --allowedTools only says what runs without asking; --tools says which built-in
+    # tools exist at all, so a role that only reads has no Edit or Write. A repo's own settings (hooks, MCP servers) are not
+    # loaded, nor are skills; MCP servers, claude.ai connectors and synced plugins only with "agent_mcp": true.
+    cmd += ["--tools", ",".join(dict.fromkeys(a.split("(")[0] for a in allowed)), "--setting-sources", "user",
+            "--disable-slash-commands", "--no-chrome"]
+    if not agent_mcp(c): cmd += ["--strict-mcp-config", "--disallowedTools", "mcp__*"]
     system = [Path(prompt_file).read_text()] if prompt_file else []
-    if isolation(c) != "off":
-        room = min(INSTRUCTIONS_LIMIT, ARG_LIMIT - sum(len(t.encode()) for t in system))
-        system += [t for t in [project_instructions(c, cwd or c["repo"], room)] if t]
+    room = min(INSTRUCTIONS_LIMIT, ARG_LIMIT - sum(len(t.encode()) for t in system))
+    system += [t for t in [project_instructions(c, cwd or c["repo"], room)] if t]
     if system: cmd += ["--append-system-prompt", "\n\n".join(system)]
     if model: cmd += ["--model", model]
     return cmd + extra
@@ -2455,17 +2482,20 @@ def doctor_check(name):
     def wrap(fn): DOCTOR_CHECKS[name] = fn; return fn
     return wrap
 
+AGENT_MCP_WARNING = "agent_mcp is on: agents load the MCP servers, connectors and plugins of forge's Claude account, outside the sandbox"
+
 @doctor_check("sandbox")
 def _d_sandbox(c, ctx):
+    mcp = [(True, f'warning: {AGENT_MCP_WARNING} (remove "agent_mcp" from forge.json to turn it off)', "")] if agent_mcp(c) else []
     if isolation(c) == "off":
-        return [(False, "isolation is off: agents and tests run with your file and network access", 'remove "isolation" from forge.json (the default is "sandbox")')]
+        return mcp + [(False, "isolation is off: agents and tests run with your file and network access", 'remove "isolation" from forge.json (the default is "sandbox")')]
     why = srt_problem()
-    if why: return [(False, "sandbox: " + why, SRT_INSTALL)]
+    if why: return mcp + [(False, "sandbox: " + why, SRT_INSTALL)]
     v = (subprocess.run(["srt", "--version"], capture_output=True, text=True).stdout or "").strip()
     hooks = "your git hooks run for forge's commits" if c.get("git_hooks") is True else 'forge\'s git skips repo hooks ("git_hooks": true to run them)'
     found = re.search(r"\d+\.\d+\.\d+", v); found = found.group(0) if found else v or "version unknown"
     note = "" if found == SRT_VERSION else f"; warning: forge is tested with {SRT_VERSION} ({SRT_INSTALL})"
-    return [(True, f"sandbox on (srt {found}){note}; {hooks}", "")]
+    return mcp + [(True, f"sandbox on (srt {found}){note}; {hooks}", "")]
 
 @doctor_check("tools")
 def _d_tools(c, ctx):
@@ -3184,7 +3214,7 @@ def write_tutorial(c, key, rpath, audit_md):
         except (Exception, SystemExit): plan = "(no plan.json)"
         body = f"AUDIT:\n{audit_md}\n\nPLAN:\n{plan}\n\nDIFF:\n{ticket_diff(c, key)}"
         cmd = claude_cmd(c, PROMPTS / "tutorial.md", REVIEWER_SETTINGS, [], 5, model,
-                         extra=["--tools", "", "--strict-mcp-config"], cwd=rpath)   # it gets everything on stdin: no tools, no MCP servers
+                         extra=["--strict-mcp-config"], cwd=rpath)   # it gets everything on stdin: no tools, no MCP servers
         r = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=agent_env(c), timeout=TUTORIAL_TIMEOUT_S)
         raw = (r.stdout or "") + "\n--- stderr ---\n" + (r.stderr or "")
         ledger_record("tutorial", model, key, r.stdout)
@@ -3247,6 +3277,7 @@ def status_note(tid, spec, st, by_id):
 def cmd_status(args):
     c = cfg(); rows = all_tasks(); counts = {}
     if isolation(c) == "off": print('WARNING: isolation is off: agents and tests run with your file and network access (forge.json "isolation")')
+    if agent_mcp(c): print(f"WARNING: {AGENT_MCP_WARNING} (forge.json)")
     order = plan_order(c)
     def key(row):
         tid, spec, _ = row; k = spec.get("ticket") or tid.split("--")[0]
