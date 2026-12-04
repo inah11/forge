@@ -2229,7 +2229,8 @@ def commit_snapshot(wt):
         except RuntimeError: return None
 
 def worktree_diff(wt):
-    diff = review_diff(["--", ".", ":(exclude)FORGE_SUMMARY.md"], wt).stdout
+    # against HEAD, not the index: what is already staged gets committed too
+    diff = review_diff(["HEAD", "--", ".", ":(exclude)FORGE_SUMMARY.md"], wt).stdout
     # -z: split on spaces, a file name could hand `git diff --no-index` a path outside the worktree
     untracked = [f for f in sh(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=wt).stdout.split("\0") if f]
     for f in untracked:
@@ -3412,15 +3413,18 @@ def cmd_review(args):
 
 def refresh_diff(tid, st):
     """`forge review --refresh`: take the diff again from the worktree as it is now, so that it is what approve commits."""
-    if st["state"] not in HUMAN_STATES | {"reviewing"}: die(f"{tid} is {st['state']}, not awaiting approval")
+    if st["state"] == "reviewing":   # its verdict, still to come, is about the diff saved now
+        die(f'{tid}: the tech lead is still reviewing; refresh when it is done (if the loop stopped mid-review: forge reject {tid} --tag env "retry")')
+    if st["state"] not in HUMAN_STATES: die(f"{tid} is {st['state']}, not awaiting approval")
     if st.get("unseen"): die(f'{tid}: nobody has reviewed this round ({st.get("reason")}). Run it again: forge reject {tid} --tag defect "..."')
     wt = Path(st["worktree"])
     why = nested_refusal(wt)
     if why: die(f"{tid}: {why}")
     old = (task_dir(tid) / "patch.diff").read_text()
-    changed = save_diff(tid, wt) != old or load(tid, "state.json")["reviewed"] != st.get("reviewed")
-    if not load(tid, "state.json")["reviewed"]: die(f"{tid}: the worktree is still changing, or git cannot read part of it; forge cannot record what you would approve")
-    if changed and st.get("reviewed"): set_state(tid, st["state"], refreshed=True, last_verdict=None)   # a reject is no false accept now
+    diff = save_diff(tid, wt); new = load(tid, "state.json")["reviewed"]
+    # marked before any stop: the next refresh compares with the patch this one wrote. A reject is then no false accept
+    if diff != old or (st.get("reviewed") and new and new != st["reviewed"]): set_state(tid, st["state"], refreshed=True, last_verdict=None)
+    if not new: die(f"{tid}: the worktree is still changing, or git cannot read part of it; forge cannot record what you would approve")
 
 def review_prompt(tid, patch, args):
     """Stay here until the task is decided or the human leaves. One key per action; nothing runs without it."""
@@ -3661,7 +3665,7 @@ Shows the next task waiting for you (or the one named): tech-lead verdict, risk,
   p  approve, push and open the PR only           c  approve and commit only
   r  reject: asks for the tag and the reason      d  print the diff here
   n  move to the next task waiting               q  leave (nothing happens)
---refresh takes the diff again from the worktree as it is now (after your own edit, say) and shows it, so approve can commit it; the reviewer does not run again.
+--refresh takes the diff again from the worktree as it is now (after your own edit, say) and shows it, so approve can commit it; the reviewer does not run again, and --refresh waits until it has finished.
 After m/p/c it offers the next waiting task. --open also opens the worktree, summary and review in your editor. --no-prompt prints the commands and exits (for scripts).""",
   "approve": """forge approve <id> [-m msg] [--pr | --merge]
 Commits the worktree as you (identity from forge.json), only if it still holds what the saved diff showed (else: forge review <id> --refresh), with the ticket key in the subject. --pr pushes and opens a PR; --merge also squash-merges, deletes the branch and pulls main. For an owner step it just records done.

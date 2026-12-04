@@ -101,7 +101,55 @@ class ChangedAfterReviewTest(ApproveCase):
         self.assert_refused()
 
 
+class StagedTest(ApproveCase):
+    def test_what_is_already_staged_is_in_the_diff_you_review(self):
+        # `git add -A` commits it, so a diff taken against the index would hide it (isolation off, or your own staging)
+        (self.worktree / "staged.py").write_text("STAGED-NEW-FILE\n")
+        (self.worktree / "README.md").write_text("app\nSTAGED-EDIT\n")
+        git(self.worktree, "add", "staged.py", "README.md")
+        self.round()
+        self.assertIn("STAGED-NEW-FILE", self.patch()); self.assertIn("STAGED-EDIT", self.patch())
+        self.assertIsNone(self.approve())
+
+
 class RefreshTest(ApproveCase):
+    def assert_verdict_marked_old(self):
+        self.assertIsNone(self.state()["last_verdict"])
+        self.assertIn("earlier diff", self.review())
+
+    def test_the_verdict_is_marked_old_even_if_nothing_was_recorded_before(self):
+        # tasks saved before this change, or a worktree that was still changing while the diff was saved
+        self.round()
+        self.forge.set_state(self.tid, "needs_human", reviewed=None, last_verdict="APPROVE")
+        (self.worktree / "app.py").write_text("never reviewed\n")
+        self.review("--refresh")
+        self.assert_verdict_marked_old()
+
+    def test_a_refresh_that_could_not_record_still_marks_the_verdict_old(self):
+        self.round()
+        self.forge.set_state(self.tid, "needs_human", last_verdict="APPROVE")
+        (self.worktree / "app.py").write_text("never reviewed\n")
+        real = self.forge.worktree_diff
+
+        def diff(wt):
+            out = real(wt); (self.worktree / "late.py").write_text("late\n"); return out
+
+        with mock.patch.object(self.forge, "worktree_diff", diff), self.assertRaises(SystemExit):
+            self.review("--refresh")
+        self.review("--refresh")   # the patch text may now be the same as the failed refresh left it
+        self.assert_verdict_marked_old()
+
+    def test_no_refresh_while_the_tech_lead_is_reviewing(self):
+        # the review that is running would put its verdict on the new diff when it finishes
+        self.round()
+        self.forge.set_state(self.tid, "reviewing")
+        (self.worktree / "app.py").write_text("changed during the review\n")
+        saved = self.state()["reviewed"]
+        with self.assertRaises(SystemExit):
+            self.review("--refresh")
+        self.assertEqual(self.state()["reviewed"], saved)
+        self.assertNotIn("changed during the review", self.patch())
+
     def test_refresh_shows_the_new_diff_and_then_approve_works(self):
         self.round()
         (self.worktree / "app.py").write_text("MY-OWN-FIX\n")
