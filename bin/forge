@@ -331,16 +331,18 @@ def env_file_of(home): return sandbox_dir() / (f"env-{home.name}.sh" if home.par
 @_or_stop
 def drop_task_homes():
     """Remove the home, and its env file, of every task whose worktree is gone."""
-    live = {home_name(p.name) for p in WT_ROOT.iterdir()} if WT_ROOT.is_dir() else set()
     base = os.open(sandbox_dir(), _DIR)
     try:
         homes = _make_dir(base, "t")
         try:
-            for name in os.listdir(homes):
+            # homes before worktrees: a home is made after its worktree, so one that another forge process makes meanwhile is not listed
+            old = os.listdir(homes); env = [n for n in os.listdir(base) if n.startswith("env-")]
+            live = {home_name(p.name) for p in WT_ROOT.iterdir()} if WT_ROOT.is_dir() else set()
+            for name in old:
                 if name not in live: _discard(homes, name)
         finally: os.close(homes)
-        for name in os.listdir(base):
-            if name.startswith("env-") and name[4:-3] not in live: _discard(base, name)
+        for name in env:
+            if name[4:-3] not in live: _discard(base, name)
     finally: os.close(base)
 
 def _discard(fd, name):
@@ -2188,6 +2190,7 @@ def start_worker(c, tid, spec, st):
             shutil.rmtree(wt, ignore_errors=True)
             if owner: sh(["git", "branch", "-D", branch], cwd=str(owner), check=False)
     if not wt.exists():
+        drop_task_homes()   # a home left from this task's earlier worktree goes with it: the new one starts clean
         sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False)
         base = f"origin/{c['base_branch']}" if sh(["git", "rev-parse", "--verify", f"origin/{c['base_branch']}"], cwd=rpath, check=False).returncode == 0 else c["base_branch"]
         sh(["git", "worktree", "add", "-B", branch, str(wt), base], cwd=rpath)

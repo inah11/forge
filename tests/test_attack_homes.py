@@ -98,6 +98,26 @@ class HomePerTaskTest(TwoTasks, extras.LockdownCase):
         self.assertFalse(gone.exists()); self.assertFalse(gone_env.exists())
         self.assertTrue((kept / "left").exists())
 
+    def test_a_worktree_made_again_for_the_same_task_gets_a_fresh_home(self):
+        # retarget, a worktree in the wrong repo, or one you removed: what the earlier run left must not reach the new one
+        f = self.forge; tid = "8--api"
+        (f.sandbox_home(self.other) / "left-by-the-earlier-run").write_text("x")
+        subprocess.run(["git", "worktree", "remove", "--force", str(self.other)], cwd=self.repo, check=True, capture_output=True)
+        f.task_dir(tid).mkdir(parents=True); (f.task_dir(tid) / "worker.log").write_text("")
+        self.c.update({"allowed_bash": [], "worker_max_turns": 1, "branch_prefix": "feat/"})
+        real = subprocess.Popen
+
+        def popen(cmd, *a, **kw):
+            if cmd[0] == "claude": raise KeyboardInterrupt   # the worktree and its home are made by then
+            return real(cmd, *a, **kw)
+
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(f, "model_for", lambda *a: "m"), \
+                mock.patch.object(f, "worker_prompt", lambda *a: "p"), mock.patch.object(f.subprocess, "Popen", popen), \
+                contextlib.suppress(KeyboardInterrupt):
+            f.start_worker(self.c, tid, {"id": tid, "goal": "g", "steps": []}, {"state": "queued"})
+        self.assertTrue(self.other.is_dir())
+        self.assertFalse((f.sandbox_home(self.other) / "left-by-the-earlier-run").exists())
+
     def test_what_a_task_locked_in_its_home_does_not_stop_the_others(self):
         home = self.forge.sandbox_home(self.worktree); (home / "d").mkdir(); (home / "d" / "f").write_text("x"); (home / "d").chmod(0)
         shutil.rmtree(self.worktree)
