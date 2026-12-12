@@ -335,7 +335,6 @@ def temp_of(home):
     agent and your own sessions share one. Kept short: past 44 bytes with /claude-<uid> it gives commands the shared one."""
     return Path(f"/tmp/fg{os.getuid()}-{hashlib.sha1(str(home).encode()).hexdigest()[:8]}")
 
-@_or_stop
 def agent_temp(home):
     """temp_of(home), made as needed. /tmp is open to every user, so a folder already there must be yours and not a link."""
     p = temp_of(home)
@@ -343,6 +342,7 @@ def agent_temp(home):
     except FileExistsError:
         st = os.lstat(p)
         if not (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()): die(f"{p} is not a folder of yours; remove it and run again")
+    except OSError as e: die(f"cannot make the temporary folder {p}: {e}")   # not _or_stop: its advice is about the sandbox home
     return p
 
 def shared_temps():

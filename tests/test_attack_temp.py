@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import test_attack_extras as extras
 from test_attack_homes import TwoTasks
@@ -60,6 +61,16 @@ class TempFolderTest(TwoTasks, extras.LockdownCase):
         p.symlink_to(self.root); self.addCleanup(p.unlink)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.forge.agent_env(self.c, self.worktree)
+
+    def test_a_full_tmp_is_not_blamed_on_the_sandbox_folder(self):
+        # the sandbox home's advice (remove forge's sandbox folder) would cost every task its caches and fix nothing
+        home = self.forge.sandbox_home(self.worktree)
+        err = io.StringIO()
+        with mock.patch.object(self.forge.os, "mkdir", side_effect=OSError(28, "No space left on device")), \
+                self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+            self.forge.agent_temp(home)
+        self.assertIn("No space left", err.getvalue()); self.assertIn(str(self.forge.temp_of(home)), err.getvalue())
+        self.assertNotIn("rm -rf", err.getvalue())
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_only_apples_tool_cache_stays_readable_in_your_temporary_folder(self):
