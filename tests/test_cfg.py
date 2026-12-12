@@ -5,19 +5,12 @@ import os
 import shutil
 import tempfile
 import unittest
-from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from unittest import mock
 
+from test_attack_refiner import load_forge
+
 FORGE = Path(__file__).resolve().parent.parent / "bin" / "forge"
-
-
-def load_forge():
-    loader = SourceFileLoader("forge_cli", str(FORGE))
-    mod = module_from_spec(spec_from_loader("forge_cli", loader))
-    loader.exec_module(mod)
-    return mod
 
 
 class CfgRepoTest(unittest.TestCase):

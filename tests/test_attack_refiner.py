@@ -4,6 +4,7 @@ The model call is faked; the test captures exactly what `forge refine` hands Cla
 environment the guard hook runs in) and plays the injected command against both layers: Claude Code's allow rules
 (approximated below) and the real bin/guard.py.
 """
+import atexit
 import contextlib
 import io
 import json
@@ -29,6 +30,10 @@ def load_forge():
     loader = SourceFileLoader("forge_cli", str(BIN / "forge"))
     mod = module_from_spec(spec_from_loader("forge_cli", loader))
     loader.exec_module(mod)
+
+    def made(home, real=mod.agent_temp):   # the agents' temporary folders are made in the real /tmp: remove them afterwards
+        p = real(home); atexit.register(shutil.rmtree, p, ignore_errors=True); return p
+    mod.agent_temp = made
     return mod
 
 

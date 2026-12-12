@@ -328,9 +328,37 @@ def agent_home(c, cwd):
 
 def env_file_of(home): return sandbox_dir() / (f"env-{home.name}.sh" if home.parent.name == "t" else "env.sh")
 
+DARWIN_TEMP = 65537   # confstr _CS_DARWIN_USER_TEMP_DIR
+
+def temp_of(home):
+    """Claude Code's temporary folder for the agents of this home, and so their commands' TMPDIR. Unless told otherwise, every
+    agent and your own sessions share one. Kept short: past 44 bytes with /claude-<uid> it gives commands the shared one."""
+    return Path(f"/tmp/fg{os.getuid()}-{hashlib.sha1(str(home).encode()).hexdigest()[:8]}")
+
+@_or_stop
+def agent_temp(home):
+    """temp_of(home), made as needed. /tmp is open to every user, so a folder already there must be yours and not a link."""
+    p = temp_of(home)
+    try: os.mkdir(p, 0o700)
+    except FileExistsError:
+        st = os.lstat(p)
+        if not (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()): die(f"{p} is not a folder of yours; remove it and run again")
+    return p
+
+def shared_temps():
+    """The temporary folders other programs and sessions use: sandboxed code may not read them."""
+    paths = ["/tmp", "/var/tmp", tempfile.gettempdir()]
+    if sys.platform == "darwin": paths.append(os.confstr(DARWIN_TEMP))   # your per-user one, also when TMPDIR says otherwise
+    return [_real(p) for p in paths]
+
+def tool_cache():
+    """One file in a shared temporary folder that stays readable: where Apple's git, python3 and the like look up the real
+    tool. Without it each run prints an error into the output."""
+    return [_real(os.path.join(os.confstr(DARWIN_TEMP), "xcrun_db"))] if sys.platform == "darwin" else []
+
 @_or_stop
 def drop_task_homes():
-    """Remove the home, and its env file, of every task whose worktree is gone."""
+    """Remove the home, with its env file and temporary folder, of every task whose worktree is gone."""
     base = os.open(sandbox_dir(), _DIR)
     try:
         homes = _make_dir(base, "t")
@@ -339,7 +367,8 @@ def drop_task_homes():
             old = os.listdir(homes); env = [n for n in os.listdir(base) if n.startswith("env-")]
             live = {home_name(p.name) for p in WT_ROOT.iterdir()} if WT_ROOT.is_dir() else set()
             for name in old:
-                if name not in live: _discard(homes, name)
+                if name not in live:
+                    _discard(homes, name); shutil.rmtree(temp_of(sandbox_dir() / "t" / name), ignore_errors=True)
         finally: os.close(homes)
         for name in env:
             if name[4:-3] not in live: _discard(base, name)
@@ -529,9 +558,9 @@ def sandbox_paths(c, cwd, also_read=(), box_home=None):
             die(f"{p} holds forge's Claude login ({account}); forge will not open it to sandboxed code")
         if p == forge or p in forge.parents: die(f"{p} holds forge's own folder ({forge}); forge will not open it to sandboxed code")
     plans = [_real(c["plans_dir"])] if c.get("plans_dir") else []
-    deny = [str(home), str(account), str(forge)] + plans + [_real(p) for p in s.get("deny_read", [])]
+    deny = [str(home), str(account), str(forge)] + shared_temps() + plans + [_real(p) for p in s.get("deny_read", [])]
     box = box_home or agent_home(c, cwd)
-    own = [str(box), str(env_file_of(box)), str(sandbox_dir() / "gitconfig")]
+    own = [str(box), str(env_file_of(box)), str(sandbox_dir() / "gitconfig")] + tool_cache()
     return list(dict.fromkeys(deny)), list(dict.fromkeys(asked + own))
 
 def submodule_pointers(root, depth=0):
@@ -548,11 +577,13 @@ def submodule_pointers(root, depth=0):
 def no_write(cwd, home=None):
     """What sandboxed code may not write inside the folders it otherwise may: the working folder's .git (a folder or a pointer
     file) and each submodule's, because forge's own git, unsandboxed, trusts what they hold; any .claude folder, because your
-    own Claude Code runs what its settings name; and KEEP in the sandbox home."""
+    own Claude Code runs what its settings name; Claude Code's shared temporary folders, which the sandbox otherwise opens for
+    writing; and KEEP in the sandbox home."""
     work = _real(cwd)
     # The top-level folder by name: srt on its own protects only its commands and agents. Subfolders need patterns: macOS only.
     claude = [f"{work}/.claude"] + ([f"{work}/**/.claude", f"{work}/**/.claude/**"] if sys.platform == "darwin" else [])
-    return [str(Path(work) / ".git")] + submodule_pointers(work) + claude + [str((home or sandbox_home()) / KEEP)]
+    temps = [_real("/tmp/claude"), _real(f"/tmp/claude-{os.getuid()}")]
+    return [str(Path(work) / ".git")] + submodule_pointers(work) + claude + temps + [str((home or sandbox_home()) / KEEP)]
 
 # ---- files in a repository checkout. Sandboxed code writes there (a worktree; the main checkout, where the gate runs at ticket
 # close) and forge reads and writes there unsandboxed: no link on the way is followed, and only ordinary files are used.
@@ -736,7 +767,7 @@ def agent_settings(c, settings_file, cwd, add_dirs=(), unsandboxed=()):
     st["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": False,
                      "network": {"allowedDomains": list(s.get("domains", [])), "strictAllowlist": True,
                                  "allowLocalBinding": bool(s.get("local_network", False))},
-                     "filesystem": {"denyRead": deny, "allowRead": allow, "allowWrite": [str(home)], "denyWrite": no_write(cwd, home)}}
+                     "filesystem": {"denyRead": deny, "allowRead": allow + [_real(agent_temp(home))], "allowWrite": [str(home)], "denyWrite": no_write(cwd, home)}}
     if unsandboxed: st["sandbox"]["excludedCommands"] = list(unsandboxed)
     st.setdefault("permissions", {})["blockReadsOutsideWorkingDirectories"] = True   # the Read tool, which the sandbox does not cover
     return st
@@ -871,7 +902,9 @@ def agent_env(c, cwd=None):
     A paid-vendor key must never reach an agent; the owner runs live tests. Extra names via forge.json strip_env; keep_env whitelists."""
     keep = set(c.get("keep_env", [])); extra = set(c.get("strip_env", []))
     env = {k: v for k, v in os.environ.items() if k in keep or not (SECRET_ENV.search(k) or k in extra)}
-    if isolation(c) != "off": env["CLAUDE_ENV_FILE"] = str(sandbox_env_file(c, agent_home(c, cwd)))
+    if isolation(c) != "off":
+        home = agent_home(c, cwd)
+        env["CLAUDE_ENV_FILE"] = str(sandbox_env_file(c, home)); env["CLAUDE_CODE_TMPDIR"] = str(agent_temp(home))
     env["CLAUDE_CONFIG_DIR"] = str(account_dir(c))
     return sdk_env(env)
 
