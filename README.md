@@ -4,7 +4,7 @@ Ten agents write the code. One human says yes or no.
 
 forge runs parallel Claude Code workers on a personal Claude subscription (no API key) against a ticket tracker: a refiner that refuses unready tickets, a planner, a tech-lead agent that answers questions and reviews every diff with a different model from the one that wrote it, a guard hook that keeps agents away from git, and an audit log committed into the repo when a ticket closes. You are the only committer.
 
-Quick start: copy `forge.example.json` to `forge.json`, point it at your repos, `forge init`, `forge login`, then `forge next <issue>`.
+Quick start: [install](#install-once-per-machine), `forge login`, then `forge next <issue>`.
 
 Parallel Claude Code workers. One human committer. Portable: clone it, point `forge.json` at your repos, run `forge init`.
 
@@ -166,12 +166,16 @@ A Gradle or Android project on macOS (use your own JDK paths; `/usr/libexec/java
 ## Install (once per machine)
 
 ```
-unzip forge.zip && cd forge
-./install.sh            # asks for the repo path, writes hook settings, sanity-checks claude + git, offers srt
+git clone https://github.com/inah11/forge.git && cd forge
+./install.sh            # first run: offers srt, creates forge.json from forge.example.json
+# edit forge.json (see below)
+./install.sh            # second run: writes hook settings, checks claude + git and your repos
 export PATH="$PWD/bin:$PATH"
 ```
 
-Edit `forge.json`: `test_cmd`, `lint_cmd`, `allowed_bash` (prefix patterns the workers may run), `max_workers` (3 is right for one Max seat), `plans_dir` (where plans live, outside any repo), `models` (per-role/tier; aliases `opus|sonnet|haiku` or full model ids), `slack_webhook` (optional).
+You need Claude Code, git, Python 3 and, for the GitHub tracker, `gh`.
+
+In `forge.json` set `repos` (each with a `path` and `test_cmd`), `tracker` and `identity`, replacing the example values. Also there: `lint_cmd`, `allowed_bash` (prefix patterns the workers may run), `max_workers` (3 is right for one Max seat), `plans_dir` (where plans live, outside any repo), `models` (per-role/tier; aliases `opus|sonnet|haiku` or full model ids), `slack_webhook` (optional).
 
 ## What do I do now?
 
@@ -265,8 +269,8 @@ One forge folder per project, each with its own `plans_dir`. `forge init` regene
 ## Limits to know
 
 - A Max seat's rate limit is shared by all workers. 3 concurrent is comfortable; 5+ will stall under load.
-- Workers run with your filesystem permissions in the worktree. Keep secrets out of the repo tree.
-- `forge approve` commits whatever is in the worktree; read the diff for anything above low risk.
+- Agents can read what is in their worktree, seeded files included, so keep secrets out of it. With `"isolation": "off"`, agents' commands and the tests have your own file and network access.
+- `forge approve` commits only the diff you were shown, so read it for anything above low risk. Ignored files are neither shown nor committed.
 - The reviewer catches spec drift and weakened tests; it does not replace your judgement on design.
 
 ## Which repo a ticket is planned in

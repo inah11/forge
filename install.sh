@@ -17,6 +17,13 @@ if ! command -v srt >/dev/null; then
   command -v srt >/dev/null || echo "srt is not installed. forge will not run tests until it is (npm install -g $SRT_PKG), unless forge.json sets \"isolation\": \"off\"."
 fi
 
+if [ ! -f "$HERE/forge.json" ]; then
+  cp "$HERE/forge.example.json" "$HERE/forge.json"
+  echo "Created $HERE/forge.json from the example."
+  echo "Edit $HERE/forge.json (repos and their test_cmd, tracker, identity, sandbox domains), then run ./install.sh again."
+  exit 0
+fi
+
 if grep -q '/ABSOLUTE/PATH/TO/REPO' "$HERE/forge.json"; then
   read -rp "Absolute path to the repo forge should work on: " REPO
   python3 - "$HERE/forge.json" "$REPO" <<'PY'
@@ -29,4 +36,4 @@ fi
 "$HERE/bin/forge" init
 echo
 echo "Add to your shell profile:   export PATH=\"$HERE/bin:\$PATH\""
-echo "Then:  forge plan tickets/example.md && forge loop"
+echo "Then:  forge login && forge doctor && forge next <issue>"
