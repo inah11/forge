@@ -39,8 +39,7 @@ class PublishCase(unittest.TestCase):
         self.git("add", "README.md"); self.git("commit", "-q", "-m", "start"); self.git("push", "-q", "-u", "origin", "main")
         f.ROOT = self.tmp
         f.LOGS = self.tmp / "logs"
-        f.TASKS = self.tmp / "tasks"
-        (self.tmp / "tickets").mkdir()
+        f.TASKS = self.tmp / "tasks"   # no tickets/ folder, as on a fresh clone (#46)
         self.c = {"repo": str(self.repo), "base_branch": "main", "test_cmd": "true", "models": {}, "plans_dir": str(self.tmp / "plans"),
                   "claude_home": str(self.tmp / "account"), "tracker": {"kind": "github", "repo": "you/app"}}
         self.goal = "add the export\n" + PLANTED_KEY

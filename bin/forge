@@ -1086,7 +1086,13 @@ def jira_transition(c, key, state_name):
     r = sh(cmd, check=False)
     print(f"tracker: {key} -> {state}" + ("" if r.returncode == 0 else f" FAILED: {r.stderr.strip()[:200]}"))
 
-def ticket_path(key): return ROOT / "tickets" / f"{key}.md"
+def tickets_dir():
+    """tickets/, made as needed: a fresh clone has none, and it must exist before anything is changed on the tracker."""
+    p = ROOT / "tickets"
+    try: p.mkdir(exist_ok=True)
+    except OSError as e: die(f"cannot make {p}: {e}")
+    return p
+def ticket_path(key): return tickets_dir() / f"{key}.md"
 
 def ticket_close(c, key, superseded_by=None, reason=""):
     """All subtasks approved and merged -> pull main, run the repo's test command there, close the issue with the PR list.
@@ -1117,6 +1123,7 @@ def close_gate(c, rname, rpath, test_cmd):
         sh(["git", "worktree", "prune"], cwd=rpath, check=False)
 
 def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
+    tickets_dir()   # before the tests, the PR and the tracker close: the marker is written last
     if superseded_by:
         for t, s, st in tasks:
             if st.get("state") not in ("approved", "withdrawn") and s.get("owner") and not st.get("pr_url"):
@@ -1169,7 +1176,7 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
         print((r.stdout or r.stderr).strip())
     else:
         jira_comment(c, key, body); jira_transition(c, key, "done") if tracker(c).get("states", {}).get("done") else None
-    (ROOT / "tickets" / f"{key}.closed").write_text(now()); print(f"closed {key}")
+    (tickets_dir() / f"{key}.closed").write_text(now()); print(f"closed {key}")
 
 def cmd_ticket(args):
     if not args: die("usage: forge ticket COS-123 | close KEY")
@@ -1181,7 +1188,6 @@ def cmd_ticket(args):
         ticket_close(c, args[1], sup, rsn); return
     key = args[0]
     txt = jira_read(c, key)
-    ticket_path(key).parent.mkdir(exist_ok=True)
     ticket_path(key).write_text(f"# {key}\n\n{txt}")
     print(f"-> {ticket_path(key)}  ({len(txt.splitlines())} lines)")
     return txt
@@ -1794,7 +1800,7 @@ def cmd_backlog(args):
         done = [st["id"] for st in b["stories"] if st.get("key") and st["key"] != st["id"]]
         if done and "--no-create" not in args: die(f"issues already exist for {', '.join(done[:5])}{'…' if len(done) > 5 else ''}; approve is not re-runnable (it would duplicate them)")
         for st in b["stories"]:
-            stale = ROOT / "tickets" / f"{st['id']}.md"
+            stale = ticket_path(st['id'])
             if stale.exists(): stale.unlink()
         if "--no-create" not in args: ensure_labels(c)
         written = []; keymap = {}
@@ -1810,7 +1816,7 @@ def cmd_backlog(args):
                 (d / "backlog.json").write_text(json.dumps(b, indent=2))
                 die(f"stopped at {st['id']} after creating {len(written)} issue(s); keys so far are saved, fix the cause and close those issues before re-running")
             key = key or st["id"]; keymap[st["id"]] = key; st["key"] = key
-            (ROOT / "tickets" / f"{key}.md").write_text(f"# {key} {st['title']}\n\n{body}")
+            ticket_path(key).write_text(f"# {key} {st['title']}\n\n{body}")
             written.append(key)
         (d / "backlog.json").write_text(json.dumps(b, indent=2))
         for repo_name, path in repos(c).items():
