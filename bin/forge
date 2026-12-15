@@ -73,6 +73,12 @@ ACTIVE_STATES = {"running", "reviewing"}
 
 def cfg():
     c = json.loads(CFG_PATH.read_text())
+    ident = c.get("identity") or {}
+    if not isinstance(ident, dict) or not all(isinstance(ident.get(k) or "", str) for k in ("name", "email")):
+        die('forge.json: "identity" must be {"name": "...", "email": "..."}, both text')
+    email = (ident.get("email") or "").strip()
+    if email.lower().endswith("@example.com") or ident.get("name") == "Your Name":   # install.sh copies the example: left as it is, every commit carries it
+        die(f"forge.json: identity is still the example ({ident.get('name', '')} <{email}>); set your own name and email, or remove \"identity\" to use git's")
     rs = {k: v for k, v in (c.get("repos") or {}).items() if not k.startswith("_")}
     if rs and not (c.get("repo") and Path(os.path.expanduser(c["repo"])).is_dir()):
         first = next(iter(rs.values())); first = first["path"] if isinstance(first, dict) else first

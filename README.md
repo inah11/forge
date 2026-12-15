@@ -58,7 +58,7 @@ Forge signs in to Claude on its own, separately from the `claude` login in your 
 
 ## Identity: one machine, two lives
 
-`forge.json → identity {name, email, signingkey, gpgsign, ssh_key}` pins author, committer and signing for every commit forge makes, as `git -c` flags, so the directory's git config cannot leak the wrong identity into a commit. `forge init` shows what git would resolve for each repo next to what forge will use and flags a mismatch. `ssh_key` (or `ssh_command`) sets `GIT_SSH_COMMAND` for pushes so the right key is used. `tracker.gh_user` pins the `gh auth login` account; forge runs `gh auth switch --user` before every tracker call.
+`forge.json → identity {name, email, signingkey, gpgsign, ssh_key}` pins author, committer and signing for every commit forge makes, as `git -c` flags, so the directory's git config cannot leak the wrong identity into a commit. `forge init` shows what git would resolve for each repo next to what forge will use and flags a mismatch. `ssh_key` (or `ssh_command`) sets `GIT_SSH_COMMAND` for pushes so the right key is used. `tracker.gh_user` pins the `gh auth login` account; forge runs `gh auth switch --user` before every tracker call. forge stops while `identity` is still the example's: the name `Your Name` or an `@example.com` address. Set your own, or remove the block to use git's.
 
 Set per forge copy: a work copy carries your work identity and `gh_user`/`twg` as appropriate; the personal copy carries yours. Belt and braces: also add `includeIf "gitdir:~/projects/personal/"` to `~/.gitconfig` so manual commits outside forge get the right identity too.
 

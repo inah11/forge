@@ -76,6 +76,7 @@ class FreshCloneTest(unittest.TestCase):
         conf = json.loads((copy / "forge.json").read_text())
         conf["repos"] = {"app": {"path": str(repo), "test_cmd": "true"}}
         conf["tracker"] = {"kind": "none"}
+        conf["identity"] = {"name": "Sam", "email": "sam@work.org"}   # the example one is refused (#47)
         conf["plans_dir"] = str(tmp / "plans")
         (copy / "forge.json").write_text(json.dumps(conf))
 
