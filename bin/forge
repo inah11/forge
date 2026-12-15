@@ -26,7 +26,7 @@
   forge loop [--every 120]        run ticks forever (foreground)
   forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row; closed tickets collapsed unless --all
   forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the worktree in your editor
-  forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR
+  forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself)
   forge reject <id> "<reason>"    send back to the worker for rework
   forge clean <id>|--done         remove worktrees (and branches if not approved)
   forge owner run <id>            run an owner step's script, judge the JUnit evidence, record it, approve on green
@@ -1134,9 +1134,7 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     open_ = [t for t, s, st in tasks if st.get("state") not in ("approved", "withdrawn")]
     if open_: die(f"not all subtasks approved: {', '.join(open_)}" + ("" if superseded_by else "; an owner step whose criterion is withdrawn closes with forge ticket close KEY --superseded-by NEW --reason \"...\""))
     for t, s, st in tasks:   # PRs merged by hand on GitHub: ask gh rather than trusting the flag
-        if st.get("pr_url") and not st.get("merged"):
-            r = sh(gh_prefix(c) + f"gh pr view {shlex.quote(st['pr_url'])} --json state -q .state", check=False)
-            if r.stdout.strip() == "MERGED": set_state(t, st["state"], merged=True); st["merged"] = True
+        if st.get("pr_url") and not st.get("merged"): check_merged(c, t, st)
     unmerged = [t for t, s, st in tasks if st.get("pr_url") and not st.get("merged")]
     if unmerged: die(f"PRs not merged yet: {', '.join(unmerged)}")
     rname, rpath, test_cmd, _ = repo_for(c, tasks[0][1])
@@ -2133,12 +2131,54 @@ def cmd_add(args):
 
 # ---------------------------------------------------------------- scheduler
 
-def deps_ok(spec):
+def base_ref(c, rpath):
+    """What a worktree starts from: origin's copy of the base branch (the one a merged PR lands in), else the local one."""
+    return f"origin/{c['base_branch']}" if sh(["git", "rev-parse", "--verify", f"origin/{c['base_branch']}"], cwd=rpath, check=False).returncode == 0 else c["base_branch"]
+
+def waiting_on(tid, tasks=None):
+    """[(task, why)] this task still waits for; why is "not approved" or "not merged". A dependency is the task plan approve made
+    for that name in the same ticket. It is met when its work is in the branch workers start from: approved and merged, an owner step
+    done (it has no forge commit), or withdrawn. A task whose worktree exists has started and waits for nothing."""
+    tasks = tasks or {t: (s, st) for t, s, st in all_tasks()}
+    spec, st = tasks[tid]
+    if st.get("worktree") and Path(st["worktree"]).exists(): return []
+    out = []
     for d in spec.get("depends_on", []):
-        full = [t for t, _, _ in all_tasks() if t.endswith("--" + d) or t == d]
-        if not full: continue
-        if (load(full[0], "state.json") or {}).get("state") != "approved": return False
-    return True
+        dep = f"{spec.get('ticket') or tid.split('--')[0]}--{d}"[:60]
+        if dep not in tasks: dep = d if d in tasks else None
+        if dep is None: continue
+        dspec, dst = tasks[dep]; state = dst.get("state")
+        if state == "withdrawn" or (state == "approved" and (dst.get("merged") or dspec.get("owner"))): continue
+        out.append((dep, "not merged" if state == "approved" else "not approved"))
+    return out
+
+class FetchFailed(RuntimeError):
+    """origin could not be read: the task stays queued and the next tick tries again."""
+
+def pr_state(c, url):
+    """OPEN, MERGED or CLOSED as GitHub says it; "" when it did not answer. The token is passed for this call only: the loop asks
+    every tick, and gh auth switch would change the account you use in your own terminal."""
+    user = tracker(c).get("gh_user")
+    token = f'GH_TOKEN="$(gh auth token --user {shlex.quote(user)} 2>/dev/null)" ' if user else ""
+    return sh(f"{token}gh pr view {shlex.quote(url)} --json state -q .state", check=False).stdout.strip()
+
+def check_merged(c, tid, st):
+    """Whether an approved task's work is in the base branch; recorded in its state. A PR is asked about on GitHub. A plain commit is
+    looked for in origin's base branch by content (git cherry also sees a squash merge; edits made before merging defeat it:
+    forge approve <id> --merged says so by hand)."""
+    if st.get("merged"): return True
+    if st.get("pr_url"):
+        landed = pr_state(c, st["pr_url"]) == "MERGED"
+    else:
+        rpath, branch = st.get("repo_path") or c["repo"], st.get("branch")
+        if not branch: return False
+        sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False, env=git_env(c))
+        r = sh(["git", "cherry", base_ref(c, rpath), branch], cwd=rpath, check=False)
+        landed = r.returncode == 0 and not any(l.startswith("+") for l in r.stdout.splitlines())
+    if landed:
+        if (load(tid, "state.json") or {}).get("state") != st["state"]: return False   # rejected while this was asking: that decision stands
+        set_state(tid, st["state"], merged=True); st["merged"] = True
+    return landed
 
 def worker_prompt(spec, feedback=None):
     keys = ("goal", "complexity", "files", "interfaces", "tests_to_write", "steps", "acceptance", "out_of_scope")
@@ -2236,9 +2276,10 @@ def start_worker(c, tid, spec, st):
             if owner: sh(["git", "branch", "-D", branch], cwd=str(owner), check=False)
     if not wt.exists():
         drop_task_homes()   # a home left from this task's earlier worktree goes with it: the new one starts clean
-        sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False)
-        base = f"origin/{c['base_branch']}" if sh(["git", "rev-parse", "--verify", f"origin/{c['base_branch']}"], cwd=rpath, check=False).returncode == 0 else c["base_branch"]
-        sh(["git", "worktree", "add", "-B", branch, str(wt), base], cwd=rpath)
+        fetched = sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False, env=git_env(c))
+        if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
+            raise FetchFailed(f"git fetch origin {c['base_branch']} failed: {' '.join(fetched.stderr.split())[-200:]} (in {rpath})")
+        sh(["git", "worktree", "add", "-B", branch, str(wt), base_ref(c, rpath)], cwd=rpath)
         seed_worktree(c, rname, rpath, wt)
     feedback = (task_dir(tid) / "feedback.md").read_text() if (task_dir(tid) / "feedback.md").exists() else None
     model = model_for(c, "worker", spec.get("complexity", "medium"), st.get("rounds", 0))
@@ -2257,7 +2298,7 @@ def start_worker(c, tid, spec, st):
     env["FORGE_PROTECT"] = os.pathsep.join(sorted({str(Path(p_).resolve()) for p_ in list(repos(c).values()) + [c.get("repo", "")] if p_}))
     proc = subprocess.Popen(cmd, cwd=wt, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True, start_new_session=True, env=env)
     proc.stdin.write(prompt); proc.stdin.close()
-    set_state(tid, "running", pid=proc.pid, started=now(), branch=branch, worktree=str(wt), model=model, repo_path=rpath, repo=rname)
+    set_state(tid, "running", pid=proc.pid, started=now(), branch=branch, worktree=str(wt), model=model, repo_path=rpath, repo=rname, fetch_error=None)
     print(f"▶ {tid} [{model}] in {rname} (pid {proc.pid})")
 
 def pid_alive(pid):
@@ -2421,10 +2462,20 @@ def tick(c):
                 print(f"⏱ {tid}: killed after {int(age)} min"); alive = False
             if alive: running += 1
             else: reap(c, tid, spec, st)
-    for tid, spec, st in all_tasks():
+    tasks = {t: (s, st) for t, s, st in all_tasks()}; checked = set()
+    for tid, (spec, st) in tasks.items():
         if running >= c["max_workers"]: break
-        if st["state"] == "queued" and deps_ok(spec):
+        if st["state"] != "queued": continue
+        for dep, why in waiting_on(tid, tasks):
+            if why != "not merged" or dep in checked: continue
+            checked.add(dep)
+            try: check_merged(c, dep, tasks[dep][1])   # merged by hand on GitHub since the last tick?
+            except Exception as e: print(f"! {dep}: cannot tell whether it is merged, so {tid} waits: {e}")
+        if not waiting_on(tid, tasks):
             try: start_worker(c, tid, spec, st); running += 1
+            except FetchFailed as e:
+                if st.get("fetch_error") != str(e): set_state(tid, "queued", fetch_error=str(e))
+                print(f"… {tid}: still queued, retried next tick: {e}")
             except Exception as e: set_state(tid, "failed", reason=str(e)); print(f"✗ {tid}: {e}")
 
 def cmd_run(_): tick(cfg())
@@ -3375,12 +3426,12 @@ def plan_order(c):
                 except Exception: pass
     return out
 
-def status_note(tid, spec, st, by_id):
+def status_note(tid, spec, st, tasks):
     """One short phrase per row: what the row is waiting for, or what you do about it."""
     s = st["state"]
     if s == "queued":
-        unmet = [d for d in spec.get("depends_on", []) if (by_id.get(d) or {}).get("state") not in (None, "approved", "withdrawn")]
-        return "after " + ", ".join(unmet) if unmet else "ready to start"
+        unmet = [f"{d.split('--', 1)[-1]} ({'PR ' if tasks[d][1].get('pr_url') and why == 'not merged' else ''}{why})" for d, why in waiting_on(tid, tasks)]
+        return "after " + ", ".join(unmet) if unmet else f"retrying: {st['fetch_error'][:70]}" if st.get("fetch_error") else "ready to start"
     if s == "running": return f"{st.get('model')} since {str(st.get('started',''))[11:16]}Z"
     if s == "needs_human": return "you: forge review --open"
     if s == "owner": return ("you: forge owner run " + tid) if spec.get("owner_run") else ("you: do it by hand, then forge approve " + tid)
@@ -3400,9 +3451,7 @@ def cmd_status(args):
         sub = tid.split("--", 1)[1] if "--" in tid else tid
         return ((len(k), k), order.get(k, {}).get(sub, 999), sub)
     rows = sorted(rows, key=key)
-    by_id = {}
-    for tid, spec, st in rows:
-        by_id[tid] = st; by_id[tid.split("--", 1)[1] if "--" in tid else tid] = st
+    tasks = {t: (s, st) for t, s, st in rows}
     closed = {k.stem for k in (ROOT / "tickets").glob("*.closed")} if (ROOT / "tickets").exists() else set()
     show_all = "--all" in args
     W = max([40] + [len(t) for t, _, _ in rows])
@@ -3415,7 +3464,7 @@ def cmd_status(args):
             if st.get("state") == "withdrawn": wdn[k] = wdn.get(k, 0) + 1
             continue
         rv = load(tid, "review.json") or {}
-        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {rv.get('risk') or '-':6} {spec['goal'][:44]:44}  {status_note(tid, spec, st, by_id)}")
+        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {rv.get('risk') or '-':6} {spec['goal'][:44]:44}  {status_note(tid, spec, st, tasks)}")
     print(f"{'state':12} {'task (ticket--subtask, plan order)':{W}} {'repo':8} {'cx/model':10} {'rework/red':10} {'risk':6} {'goal':44}  note")
     print("\n".join(lines) or "(no tasks)")
     for k, n in sorted(hidden.items(), key=lambda x: (len(x[0]), x[0])): print(f"{'closed':12} {k:{W}} {n - wdn.get(k, 0)} subtask(s) approved and merged" + (f", {wdn[k]} withdrawn" if wdn.get(k) else "") + "; issue closed (--all shows them)")
@@ -3445,17 +3494,23 @@ def next_step(c, rows):
     if failed:
         st0 = next(st for t, _, st in rows if t == failed[0]); why = st0.get("reason") or ""
         return f"{failed[0]} failed ({why[:70]}). " + failed_next(c, failed[0], st0)
-    if running: return f"nothing for you; {len(running)} running, {len(queued)} queued. Check back in a few minutes."
-    if queued and owner:
-        blockers = {d for t, s, _ in rows if t in queued for d in s.get("depends_on", [])}
-        if any(any(o.endswith("--" + d) for d in blockers) for o in owner): return f"queued tasks wait on your owner step {owner[0]}: forge owner run {owner[0]}"
+    tasks = {t: (s, st) for t, s, st in rows}
+    waits = {t: waiting_on(t, tasks) for t in queued}
+    held = {(t, tasks[d][1]["pr_url"]) for t in queued for d, why in waits[t] if why == "not merged" and tasks[d][1].get("pr_url")}
+    merge = f"merge {', '.join(sorted({pr for _, pr in held}))}; {len({t for t, _ in held})} queued task(s) wait for it (the loop notices on its next tick)"
+    if running: return f"{merge if held else 'nothing for you'}; {len(running)} running, {len(queued)} queued. Check back in a few minutes."
+    step = next((o for o in owner if any(d == o for deps in waits.values() for d, _ in deps)), None)
+    if step: return f"queued tasks wait on your owner step {step}: forge owner run {step}"
     if owner and not queued:
         sp = next((s for t, s, _ in rows if t == owner[0]), {})
         return f"owner step {owner[0]}: forge owner run {owner[0]}" if sp.get("owner_run") else f"owner step {owner[0]}: no script (planned before owner run existed); do tasks/{owner[0]}/spec.json steps by hand, then forge approve {owner[0]}"
     if queued:
-        ready = [t for t, s, _ in rows if t in queued and deps_ok(s)]
+        ready = [t for t in queued if not waits[t]]
+        stuck = next((tasks[t][1]["fetch_error"] for t in ready if tasks[t][1].get("fetch_error")), None)
+        if stuck: return f"{stuck}. The loop retries every tick; if it is not the network, fix the repo's origin."
+        if held: return merge + (f"; {len(ready)} more ready to start" if ready else "")
         if ready: return f"{len(ready)} queued and ready; the loop starts them on its next tick (every {c.get('loop_every', 120)}s). Still queued after 5 minutes means forge loop is not running: start it."
-        return f"{len(queued)} queued, all blocked on a dependency that is not approved yet (see the note column)."
+        return f"{len(queued)} queued, all blocked on a dependency that is not approved or not merged yet (see the note column; one merged by hand without a forge PR: forge approve <id> --merged)."
     tickets = {s.get("jira") for _, s, _ in rows if s.get("jira")}
     done = [k for k in sorted(tickets, key=lambda x: (len(x), x)) if all(st["state"] in ("approved", "withdrawn") for _, s, st in rows if s.get("jira") == k) and not (ROOT / "tickets" / f"{k}.closed").exists()]
     if done: return f"ticket {done[-1]} complete: forge ticket close {done[-1]}, then forge next <next issue number>"
@@ -3549,8 +3604,13 @@ def elapsed_review(st):
     return min(int((datetime.now(timezone.utc) - t0).total_seconds()), REVIEW_CAP_S)
 
 def cmd_approve(args):
-    if not args: die("usage: forge approve <id> [-m msg] [--pr]")
+    if not args: die("usage: forge approve <id> [-m msg] [--pr | --merge] | forge approve <id> --merged")
     c = cfg(); tid = args[0]; st = load(tid, "state.json"); spec = load(tid, "spec.json")
+    if "--merged" in args:   # work merged outside forge (another host, edited before merging) that check_merged cannot recognise
+        if st["state"] != "approved": die(f"{tid} is {st['state']}: --merged is for a task you approved and have merged yourself")
+        if st.get("pr_url") and (pr := pr_state(c, st["pr_url"])) not in ("MERGED", "CLOSED"):
+            die(f"{tid}: " + (f"its PR is still open, merge it first: {st['pr_url']}" if pr == "OPEN" else f"GitHub did not say whether {st['pr_url']} is merged; try again"))
+        set_state(tid, "approved", merged=True); print(f"{tid} marked merged"); return
     if st["state"] == "owner":
         round_log(tid, round=0, outcome="owner_done"); set_state(tid, "approved", committed=now())
         print(f"{tid} marked done by owner (no forge commit; your own PR carries it)"); return
@@ -3759,7 +3819,8 @@ Shows the next task waiting for you (or the one named): tech-lead verdict, risk,
 After m/p/c it offers the next waiting task. --open also opens the worktree, summary and review in your editor. --no-prompt prints the commands and exits (for scripts).""",
   "approve": """forge approve <id> [-m msg] [--pr | --merge]
 Commits the worktree as you (identity from forge.json), only if it still holds what the saved diff showed (else: forge review <id> --refresh), with the ticket key in the subject. --pr pushes and opens a PR; --merge also squash-merges, deletes the branch and pulls main. For an owner step it just records done.
-Forced-high risk (opus worker reviewed by sonnet) means read the diff yourself first.""",
+Forced-high risk (opus worker reviewed by sonnet) means read the diff yourself first.
+--merged marks an approved task as merged, for work you merged outside forge (a task waiting on it then starts; refused while its PR is open); forge notices a merged PR, or a branch whose changes are in origin's base branch, by itself.""",
   "reject": """forge reject <id> --tag defect|spec|style|env "reason" [--repo NAME]
 Sends the task back. defect = code wrong (false accept if the tech lead had approved); spec = plan wrong; style; env = not the worker's fault, re-queued without counting. The reason goes to the worker as feedback.
 --repo NAME moves the task to another mapped repo (its files turned out to live there): the old worktree and branch are dropped and it starts fresh in the new repo.""",

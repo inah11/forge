@@ -1,0 +1,226 @@
+"""A task starts only when the work it depends on is in the branch workers start from (issue 43): approved is not merged.
+A real local git origin; `gh` and the worker are faked."""
+import contextlib
+import io
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_attack_refiner import load_forge
+
+PR = "https://github.com/you/app/pull/9"
+
+
+class Reached(Exception):
+    """Raised by the fake of the call that launches a worker."""
+
+
+class DependencyCase(unittest.TestCase):
+    def setUp(self):
+        self.forge = f = load_forge()
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.origin, self.repo = self.tmp / "origin.git", self.tmp / "app"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.origin), cwd=self.tmp)
+        self.git("clone", "-q", str(self.origin), str(self.repo), cwd=self.tmp)
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self.git("config", k, v)
+        (self.repo / "a.txt").write_text("start\n")
+        self.git("checkout", "-q", "-B", "main"); self.git("add", "."); self.git("commit", "-q", "-m", "start"); self.git("push", "-q", "-u", "origin", "main")
+        f.ROOT = self.tmp; f.TASKS = self.tmp / "tasks"; f.LOGS = self.tmp / "logs"; f.WT_ROOT = self.tmp / ".worktrees"
+        (self.tmp / "logs").mkdir()
+        self.c = {"repo": str(self.repo), "base_branch": "main", "branch_prefix": "feat/", "max_workers": 3, "worker_timeout_min": 40,
+                  "test_cmd": "true", "models": {}, "plans_dir": str(self.tmp / "plans"), "allowed_bash": [], "worker_max_turns": 1,
+                  "claude_home": str(self.tmp / "account"), "tracker": {"kind": "github", "repo": "you/app"}}
+        self.pr_state = "OPEN"; self.pr_views = []; self.on_pr_view = lambda: None
+        real_sh = f.sh
+        self.started = []
+        self.real_start = f.start_worker
+
+        def fake_sh(cmd, cwd=None, check=True, capture=True, env=None):
+            if "gh pr view" in (cmd if isinstance(cmd, str) else " ".join(cmd)):
+                self.pr_views.append(cmd); self.on_pr_view()
+                return subprocess.CompletedProcess(cmd, 0, stdout=self.pr_state + "\n", stderr="")
+            return real_sh(cmd, cwd, check, capture, env)
+        for p in (mock.patch.object(f, "cfg", lambda: self.c), mock.patch.object(f, "sh", fake_sh),
+                  mock.patch.object(f, "start_worker", lambda c, tid, spec, st: self.started.append(tid))):
+            p.start(); self.addCleanup(p.stop)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.repo, check=True, capture_output=True, text=True).stdout
+
+    def task(self, key, sub, state, depends=(), owner=False, **extra):
+        tid = f"{key}--{sub}"
+        self.forge.save(tid, "spec.json", {"id": sub, "ticket": key, "jira": key, "goal": sub, "repo": None, "owner": owner, "depends_on": list(depends)})
+        self.forge.set_state(tid, state, rounds=0, **extra)
+        return tid
+
+    def tick(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.forge.tick(self.c)
+        return out.getvalue()
+
+    def status(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.forge.cmd_status([])
+        return out.getvalue()
+
+    def merged_flag(self, tid):
+        return self.forge.load(tid, "state.json").get("merged")
+
+
+class WaitForTheMergeTest(DependencyCase):
+    def test_an_open_pr_holds_the_dependent_back_until_it_is_merged(self):
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        self.task("7", "web", "queued", ["api"])
+        self.tick()
+        self.assertEqual(self.started, [])
+        out = self.status()
+        self.assertIn("PR not merged", out); self.assertIn(PR, out)
+        self.pr_state = "MERGED"
+        self.tick()
+        self.assertEqual(self.started, ["7--web"]); self.assertTrue(self.merged_flag("7--api"))
+
+    def test_a_plain_approve_waits_until_the_branch_is_in_the_base_branch(self):
+        self.git("checkout", "-q", "-b", "feat/7-api"); (self.repo / "api.txt").write_text("api\n")
+        self.git("add", "."); self.git("commit", "-q", "-m", "api"); self.git("checkout", "-q", "main")
+        self.task("7", "api", "approved", branch="feat/7-api", repo_path=str(self.repo), merged=False)
+        self.task("7", "web", "queued", ["api"])
+        self.tick()
+        self.assertEqual(self.started, [])
+        self.git("merge", "-q", "--squash", "feat/7-api"); self.git("commit", "-q", "-m", "api (squashed)"); self.git("push", "-q")
+        self.tick()
+        self.assertEqual(self.started, ["7--web"])
+
+    def test_a_subtask_of_the_same_name_in_another_ticket_does_not_count(self):
+        self.task("41", "api", "approved", merged=True)
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        self.task("7", "web", "queued", ["api"])
+        self.tick()
+        self.assertEqual(self.started, [])
+
+    def test_a_finished_owner_step_and_a_withdrawn_one_do_not_hold_anything_back(self):
+        self.task("7", "device", "approved", owner=True)
+        self.task("7", "old", "withdrawn")
+        self.task("7", "web", "queued", ["device", "old"])
+        self.tick()
+        self.assertEqual(self.started, ["7--web"])
+
+    def test_a_task_with_its_worktree_is_not_held_back(self):
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        self.task("7", "web", "queued", ["api"], worktree=str(self.tmp))   # a rework round: it has started
+        self.tick()
+        self.assertEqual(self.started, ["7--web"])
+
+    def test_approve_merged_marks_it_by_hand_and_only_for_an_approved_task(self):
+        self.task("7", "api", "approved", merged=False)
+        self.task("7", "web", "queued", ["api"])
+        self.tick()
+        self.assertEqual(self.started, [])
+        self.forge.cmd_approve(["7--api", "--merged"])
+        self.assertTrue(self.merged_flag("7--api"))
+        self.tick()
+        self.assertEqual(self.started, ["7--web"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.forge.cmd_approve(["7--web", "--merged"])
+
+    def test_approve_merged_is_refused_unless_github_says_the_pr_is_no_longer_open(self):
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        for self.pr_state in ("OPEN", ""):   # "": GitHub did not answer
+            with self.subTest(self.pr_state), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.forge.cmd_approve(["7--api", "--merged"])
+            self.assertFalse(self.merged_flag("7--api"))
+        self.pr_state = "CLOSED"   # merged some other way, the PR closed unmerged
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.forge.cmd_approve(["7--api", "--merged"])
+        self.assertTrue(self.merged_flag("7--api"))
+
+    def test_a_dependency_whose_repo_folder_is_gone_does_not_stop_the_other_tasks(self):
+        self.task("7", "api", "approved", branch="feat/7-api", repo_path=str(self.tmp / "moved"), merged=False)
+        self.task("7", "web", "queued", ["api"])
+        self.task("8", "other", "queued")
+        self.assertIn("7--api", self.tick())
+        self.assertEqual(self.started, ["8--other"])
+        self.assertEqual(self.forge.load("7--web", "state.json")["state"], "queued")
+
+    def test_a_reject_made_during_the_merge_check_is_kept(self):
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        self.task("7", "web", "queued", ["api"])
+        self.pr_state = "MERGED"
+        self.on_pr_view = lambda: self.forge.cmd_reject(["7--api", "--tag", "defect", "wrong result"])
+        self.tick()
+        self.assertEqual(self.forge.load("7--api", "state.json")["state"], "queued")
+        self.assertEqual(self.started, [])
+
+    def test_the_merge_check_asks_once_per_pr_and_leaves_the_active_gh_account_alone(self):
+        self.c["tracker"]["gh_user"] = "someone"
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        for sub in ("a", "b", "c"): self.task("7", sub, "queued", ["api"])
+        self.tick()
+        self.assertEqual(len(self.pr_views), 1)
+        self.assertNotIn("auth switch", self.pr_views[0]); self.assertIn("gh auth token --user someone", self.pr_views[0])
+
+
+class NextStepTest(DependencyCase):
+    def next(self):
+        return self.forge.next_step(self.c, list(self.forge.all_tasks()))
+
+    def test_it_names_the_pr_not_another_tickets_owner_step(self):
+        self.task("41", "device", "owner", owner=True)
+        self.task("7", "device", "approved", owner=True)
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        self.task("7", "web", "queued", ["device", "api"])
+        self.assertIn(PR, self.next())
+
+    def test_it_names_the_owner_step_that_blocks(self):
+        self.task("41", "device", "owner", owner=True)
+        self.task("7", "signing", "owner", owner=True)
+        self.task("7", "web", "queued", ["signing"])
+        self.assertIn("7--signing", self.next()); self.assertNotIn("41--device", self.next())
+
+    def test_it_counts_only_the_tasks_waiting_on_the_pr_and_names_it_while_others_run(self):
+        self.task("7", "api", "approved", pr_url=PR, merged=False)
+        self.task("7", "web", "queued", ["api"])
+        self.task("8", "x", "reviewing")
+        for i in range(4): self.task("8", f"q{i}", "queued", ["x"])
+        self.assertIn("1 queued task(s) wait", self.next())
+        self.task("9", "r", "running")
+        self.assertIn(PR, self.next()); self.assertIn("1 running", self.next())
+
+
+class FailedFetchTest(DependencyCase):
+    def test_a_worktree_is_not_built_on_an_old_copy_when_the_fetch_fails(self):
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        f = self.forge
+        with mock.patch.object(f, "model_for", lambda *a: "m"), mock.patch.object(f, "claude_cmd", mock.Mock(side_effect=Reached)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError) as why:
+                self.real_start(self.c, "7--web", {"id": "web", "ticket": "7", "jira": "7", "goal": "g", "steps": []}, {"state": "queued"})
+        self.assertIn("fetch", str(why.exception))
+        self.assertFalse((f.WT_ROOT / "7--web").exists())
+
+    def test_tasks_stay_queued_through_an_outage_and_start_after_it(self):
+        f = self.forge
+        url = self.git("remote", "get-url", "origin").strip()
+        self.task("7", "a", "queued"); self.task("7", "b", "queued")
+        state = lambda: [f.load(t, "state.json") for t in ("7--a", "7--b")]
+        with mock.patch.object(f, "start_worker", self.real_start), mock.patch.object(f, "claude_cmd", lambda *a, **k: ["true"]):
+            self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+            self.assertIn("git fetch", self.tick())
+            self.assertIn("git fetch", self.status())   # says why nothing starts
+            before = [len(st["history"]) for st in state()]
+            self.tick()
+            self.assertEqual([st["state"] for st in state()], ["queued", "queued"])
+            self.assertEqual([len(st["history"]) for st in state()], before)   # a long outage does not grow the file every tick
+            self.git("remote", "set-url", "origin", url)
+            self.tick()
+        self.assertEqual([st["state"] for st in state()], ["running", "running"])
+        self.assertFalse(any(st.get("fetch_error") for st in state()))
+
+
+if __name__ == "__main__":
+    unittest.main()
