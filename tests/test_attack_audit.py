@@ -124,6 +124,14 @@ class ReviewGateTest(PublishCase):
         self.assertTrue([l for l in self.gh if "pr merge" in l])
         self.assertTrue((self.tmp / "tickets" / "7.closed").exists())
 
+    def test_a_tickets_folder_that_cannot_be_made_stops_before_anything_is_sent(self):
+        (self.tmp / "tickets").write_text("a file where the folder should be")
+        out, stopped = self.close("y")
+        self.assertTrue(stopped, out)
+        self.assertIn("cannot make", out)
+        self.assertEqual(self.gh, [])   # the issue is still open, and no PR was made
+        self.assert_nothing_left_the_machine()
+
     def test_yes_in_full_also_publishes(self):
         out, stopped = self.close("yes")
         self.assertFalse(stopped, out)
