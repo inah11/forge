@@ -1814,6 +1814,7 @@ def cmd_backlog(args):
                 (d / "backlog.json").write_text(json.dumps(b, indent=2))
                 die(f"stopped at {st['id']} after creating {len(written)} issue(s); keys so far are saved, fix the cause and close those issues before re-running")
             key = key or st["id"]; keymap[st["id"]] = key; st["key"] = key
+            if "--no-create" not in args: (d / "backlog.json").write_text(json.dumps(b, indent=2))   # save each key as soon as it exists, before the ticket file
             ticket_path(key).write_text(f"# {key} {st['title']}\n\n{body}")
             written.append(key)
         (d / "backlog.json").write_text(json.dumps(b, indent=2))
