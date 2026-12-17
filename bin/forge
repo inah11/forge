@@ -1095,7 +1095,7 @@ def tickets_dir():
 def ticket_path(key): return tickets_dir() / f"{key}.md"
 
 def ticket_close(c, key, superseded_by=None, reason=""):
-    """All subtasks approved and merged -> pull main, run the repo's test command there, close the issue with the PR list.
+    """All subtasks approved and merged -> fetch origin's base branch, run the repo's test command on it, close the issue with the PR list.
     --superseded-by NEW: owner steps still open are withdrawn (their acceptance criterion moved to NEW); worker subtasks must still be approved."""
     tasks = [(t, s, st) for t, s, st in all_tasks() if s.get("jira") == key]
     if not tasks: die(f"no tasks for {key}")
@@ -1110,10 +1110,10 @@ def ticket_close(c, key, superseded_by=None, reason=""):
         raise
 
 def close_gate(c, rname, rpath, test_cmd):
-    """The test run at ticket close, in a throwaway checkout of the base branch. Tests may write to their folder, and a folder
+    """The test run at ticket close, in a throwaway checkout of the base branch (origin's copy, where the merged work is). Tests may write to their folder, and a folder
     that is your own checkout would keep what they leave (ignored files, a node_modules) for your next build to run, unsandboxed."""
     wt = WT_ROOT / f"close-{os.getpid()}-{os.urandom(4).hex()}"
-    sh(["git", "worktree", "add", "--detach", str(wt), c["base_branch"]], cwd=rpath)
+    sh(["git", "worktree", "add", "--detach", str(wt), base_ref(c, rpath)], cwd=rpath)
     try:
         seed_worktree(c, rname, rpath, wt)
         return run_gate(test_cmd, wt)
@@ -1144,10 +1144,22 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     rname, rpath, test_cmd, _ = repo_for(c, tasks[0][1])
     cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
     if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
-    sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))
-    print(f"running {test_cmd} on {rname} {c['base_branch']}…", flush=True)
+    fetched = fetch_base(c, rpath)
+    if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
+        die(f"git fetch origin {c['base_branch']} failed in {rpath}, so the tests could run on old code; not closing {key}: {' '.join(fetched.stderr.split())[-200:]}\nFix that, then {retry}.")
+    sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))   # your checkout only: the tests run on ref
+    ref = base_ref(c, rpath)
+    if ref != c["base_branch"]:   # work merged and marked --merged but never pushed would close untested
+        base = c["base_branch"]
+        count = lambda span: int(sh(["git", "rev-list", "--count", span], cwd=rpath).stdout)
+        ahead = count(f"{ref}..{base}")
+        if ahead:
+            fix = (f"They have diverged: compare with git log {ref}..{base}. If origin already has the work, keep a copy (git branch {base}-backup) and git reset --keep {ref}; if not, merge it on origin."
+                   if count(f"{base}..{ref}") else f"Push them (git push origin {base}) or move them to another branch.")
+            die(f"{ahead} commit(s) on your {base} in {rpath} are not on origin, so they would not be tested; not closing {key}.\n{fix}\nThen {retry}.")
+    print(f"running {test_cmd} on {rname} {ref}…", flush=True)
     status, tail = close_gate(c, rname, rpath, test_cmd)
-    if status != "green": print(tail[-2000:]); die(f"{c['base_branch']} is {status}; not closing {key}")
+    if status != "green": print(tail[-2000:]); die(f"{ref} is {status}; not closing {key}")
     prs = [st.get("pr_url") for t, s, st in tasks if st.get("pr_url")]
     wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
     def closing(prs):
@@ -2140,6 +2152,11 @@ def base_ref(c, rpath):
     """What a worktree starts from: origin's copy of the base branch (the one a merged PR lands in), else the local one."""
     return f"origin/{c['base_branch']}" if sh(["git", "rev-parse", "--verify", f"origin/{c['base_branch']}"], cwd=rpath, check=False).returncode == 0 else c["base_branch"]
 
+def fetch_base(c, rpath):
+    """Fetch origin's base branch into origin/<base>, also in a clone whose fetch settings leave it out (cloned with --single-branch)."""
+    b = c["base_branch"]
+    return sh(["git", "fetch", "--quiet", "origin", f"+refs/heads/{b}:refs/remotes/origin/{b}"], cwd=rpath, check=False, env=git_env(c))
+
 def waiting_on(tid, tasks=None):
     """[(task, why)] this task still waits for; why is "not approved" or "not merged". A dependency is the task plan approve made
     for that name in the same ticket. It is met when its work is in the branch workers start from: approved and merged, an owner step
@@ -2182,7 +2199,7 @@ def check_merged(c, tid, st):
     else:
         rpath, branch = st.get("repo_path") or c["repo"], st.get("branch")
         if not branch: return False
-        fetched = sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False, env=git_env(c))
+        fetched = fetch_base(c, rpath)
         base = base_ref(c, rpath)
         r = sh(["git", "cherry", base, branch], cwd=rpath, check=False)
         landed = r.returncode == 0 and not any(l.startswith("+") for l in r.stdout.splitlines())
@@ -2294,7 +2311,7 @@ def start_worker(c, tid, spec, st):
             if owner: sh(["git", "branch", "-D", branch], cwd=str(owner), check=False)
     if not wt.exists():
         drop_task_homes()   # a home left from this task's earlier worktree goes with it: the new one starts clean
-        fetched = sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False, env=git_env(c))
+        fetched = fetch_base(c, rpath)
         if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
             raise FetchFailed(f"git fetch origin {c['base_branch']} failed: {' '.join(fetched.stderr.split())[-200:]} (in {rpath})")
         sh(["git", "worktree", "add", "-B", branch, str(wt), base_ref(c, rpath)], cwd=rpath)
@@ -3300,7 +3317,7 @@ def publish_files(c, rpath, key, branch, rel_files, subject, body, retry=None, s
     else: again = f"The issue is still open: {retry} renders the files again and asks again."
     review_files(c, rp, rel_files, again, show)
     if on_yes: on_yes()
-    sh(["git", "fetch", "-q", "origin"], cwd=rp, check=False, env=git_env(c))
+    fetch_base(c, rp)
     sh(["git", "checkout", "-q", "-B", branch, f"origin/{c['base_branch']}"], cwd=rp)
     sh(["git", "add", "--"] + rel_files, cwd=rp)
     commit = ["git"] + git_id_flags(c) + ["commit", "-q", "-m", subject, "-m", body] + shlex.split(c.get("signoff_commit_flags", ""))
@@ -3848,7 +3865,7 @@ Sends the task back. defect = code wrong (false accept if the tech lead had appr
 --repo NAME moves the task to another mapped repo (its files turned out to live there): the old worktree and branch are dropped and it starts fresh in the new repo.""",
   "ticket": """forge ticket KEY | close KEY
 ticket KEY     fetch the issue (title, body, comments) into tickets/KEY.md
-close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the repo's tests on main, closes the issue with the PR list. Nothing else closes issues.
+close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the repo's tests on origin's main, closes the issue with the PR list. Nothing else closes issues.
 close KEY --superseded-by NEW --reason "..."
                same, but owner steps still open (no PR) are withdrawn: their acceptance criterion moved to issue NEW. The audit and the closing comment record the reason. Worker subtasks must still be approved.""",
   "clean": "forge clean <id> | --done\nRemoves worktrees (and branches if not approved). --done cleans every approved task. Safe after a merge.",

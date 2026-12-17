@@ -171,7 +171,7 @@ class CloseNeedsTheMergeTest(DependencyCase):
     def setUp(self):
         super().setUp()
         f = self.forge; self.c["audit"] = False; self.closed = []
-        inner = f.sh
+        inner = f.sh; self.real_close_gate = f.close_gate
 
         def fake_sh(cmd, *a, **k):
             if "gh issue close" in (cmd if isinstance(cmd, str) else " ".join(cmd)):
@@ -247,6 +247,75 @@ class CloseNeedsTheMergeTest(DependencyCase):
         out, refused = self.close()
         self.assertTrue(refused, out); self.assertIn("could not check", out); self.assertNotIn("not merged into", out)
         self.assertEqual(self.closed, [])
+
+
+    def push_from_elsewhere(self):
+        """The api work squash-merged on GitHub: it reaches origin, not your checkout."""
+        other = self.tmp / "other"
+        self.git("clone", "-q", str(self.origin), str(other), cwd=self.tmp)
+        (other / "api.txt").write_text("api\n")
+        self.git("add", ".", cwd=other)
+        self.git("-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "api (squashed)", cwd=other)
+        self.git("push", "-q", cwd=other)
+
+    def close_tested(self):
+        """close() with the real test-run checkout: also the .txt files each test run saw."""
+        tested = []
+        with mock.patch.object(self.forge, "close_gate", self.real_close_gate), \
+                mock.patch.object(self.forge, "run_gate", lambda cmd, wt: (tested.append(sorted(p.name for p in Path(wt).glob("*.txt"))), ("green", ""))[1]):
+            out, refused = self.close()
+        return out, refused, tested
+
+    def test_the_tests_run_on_origins_copy_when_the_local_base_branch_cannot_be_updated(self):
+        self.push_from_elsewhere()
+        (self.repo / "api.txt").write_text("untracked, in the way of the pull\n")
+        out, refused, tested = self.close_tested()
+        self.assertFalse(refused, out)
+        self.assertEqual(tested, [["a.txt", "api.txt"]])
+
+    def test_work_merged_only_into_your_local_base_branch_is_refused(self):
+        self.git("merge", "-q", "--squash", "feat/7-api"); self.git("commit", "-q", "-m", "api (squashed, not pushed)")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.forge.cmd_approve(["7--api", "--merged"])
+        out, refused, tested = self.close_tested()
+        self.assertTrue(refused, out); self.assertEqual(tested, []); self.assertEqual(self.closed, [])
+        self.assertIn("1 commit", out); self.assertIn("not on origin", out); self.assertIn("git push origin main", out)
+        self.assertNotIn("diverged", out)
+
+    def test_a_diverged_local_base_branch_is_refused_without_advising_a_push(self):
+        self.push_from_elsewhere()
+        (self.repo / "mine.txt").write_text("unpushed\n"); self.git("add", "."); self.git("commit", "-q", "-m", "mine")
+        self.forge.set_state("7--api", "approved", merged=True)
+        out, refused, tested = self.close_tested()
+        self.assertTrue(refused, out); self.assertEqual(tested, []); self.assertEqual(self.closed, [])
+        self.assertIn("diverged", out); self.assertIn("git log origin/main..main", out); self.assertNotIn("git push", out)
+
+    def test_a_clone_whose_fetch_settings_leave_out_the_base_branch_still_tests_origins_copy(self):
+        self.git("config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.push_from_elsewhere()
+        out, refused, tested = self.close_tested()
+        self.assertFalse(refused, out)
+        self.assertEqual(tested, [["a.txt", "api.txt"]])
+
+    def test_a_red_run_names_the_branch_it_tested(self):
+        self.forge.set_state("7--api", "approved", merged=True)
+        with mock.patch.object(self.forge, "close_gate", lambda *a: ("red", "boom")):
+            out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("origin/main is red", out)
+
+    def test_an_origin_that_cannot_be_read_stops_the_close_even_for_work_already_marked_merged(self):
+        self.forge.set_state("7--api", "approved", merged=True)
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("git fetch", out); self.assertIn("forge ticket close 7", out)
+        self.assertEqual(self.closed, [])
+
+    def test_a_repo_with_no_origin_still_closes(self):
+        self.git("merge", "-q", "--squash", "feat/7-api"); self.git("commit", "-q", "-m", "api (squashed)")
+        self.git("remote", "remove", "origin")
+        out, refused = self.close()
+        self.assertFalse(refused, out); self.assertEqual(len(self.closed), 1)
 
 
 class NextStepTest(DependencyCase):
