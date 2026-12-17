@@ -58,6 +58,8 @@ class TutorialTest(unittest.TestCase):
             return done(cmd, f"DIFF-MARKER for {line.split()[-1]}")
         if "rev-parse --abbrev-ref HEAD" in line:
             return done(cmd, "main\n")
+        if "rev-list --count" in line:
+            return done(cmd, "0\n")
         return done(cmd)
 
     def published_files(self):
