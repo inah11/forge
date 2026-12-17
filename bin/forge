@@ -1141,18 +1141,27 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
         except (OSError, CannotCheck) as e: unchecked.append(f"{t}: {e}")
     if unchecked: die(f"could not check whether these are merged, so nothing is closed: {'; '.join(unchecked)}. Fix that and close again (a subtask without a PR that you know is merged: forge approve <id> --merged)")
     if unmerged: die(f"not merged into {c['base_branch']} yet: {', '.join(unmerged)}. Merge and close again; if the code is already there and forge cannot see it: forge approve <id> --merged")
-    rname, rpath, test_cmd, _ = repo_for(c, tasks[0][1])
-    cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
-    if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
-    sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))
-    print(f"running {test_cmd} on {rname} {c['base_branch']}…", flush=True)
-    status, tail = close_gate(c, rname, rpath, test_cmd)
-    if status != "green": print(tail[-2000:]); die(f"{c['base_branch']} is {status}; not closing {key}")
+    gate_repos = []   # each repo among the subtasks that are not withdrawn, in the order they first appear (#59)
+    for t, spec, st in tasks:
+        if st.get("state") == "withdrawn": continue
+        info = repo_for(c, spec)
+        if info[0] not in [g[0] for g in gate_repos]: gate_repos.append(info)
+    if not gate_repos: gate_repos = [repo_for(c, tasks[0][1])]
+    several = len(gate_repos) > 1
+    for rname, rpath, test_cmd, _ in gate_repos:
+        cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
+        if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
+        sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))
+        print(f"running {test_cmd} on {rname} {c['base_branch']}…", flush=True)
+        status, tail = close_gate(c, rname, rpath, test_cmd)
+        if status != "green": print(tail[-2000:]); die(f"{rname + ' ' if several else ''}{c['base_branch']} is {status}; not closing {key}")
+    rname, rpath, test_cmd, _ = gate_repos[0]   # the audit is written into the first repo, as before
+    tested = "; ".join(f"{cmd} green on {name} {c['base_branch']}" for name, _, cmd, _ in gate_repos) if several else f"{test_cmd} green on {c['base_branch']}"
     prs = [st.get("pr_url") for t, s, st in tasks if st.get("pr_url")]
     wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
     def closing(prs):
         """The closing comment with secrets masked, not yet redacted."""
-        body = f"{len(tasks) - len(wd)} subtask(s) merged; {test_cmd} green on {c['base_branch']}.\n" + "\n".join(f"- {p}" for p in prs)
+        body = f"{len(tasks) - len(wd)} subtask(s) merged; {tested}.\n" + "\n".join(f"- {p}" for p in prs)
         if wd:
             logged = next((x for x in reversed((load(wd[0], "state.json") or {}).get("round_log", [])) if x.get("outcome") == "withdrawn"), {})
             why = reason or logged.get("reason", "")   # recorded by an earlier close that was approved but did not merge
