@@ -1223,30 +1223,39 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
         except (OSError, CannotCheck) as e: unchecked.append(f"{t}: {e}")
     if unchecked: die(f"could not check whether these are merged, so nothing is closed: {'; '.join(unchecked)}. Fix that and close again (a subtask without a PR that you know is merged: forge approve <id> --merged)")
     if unmerged: die(f"not merged into {c['base_branch']} yet: {', '.join(unmerged)}. Merge and close again; if the code is already there and forge cannot see it: forge approve <id> --merged")
-    rname, rpath, test_cmd, _ = repo_for(c, tasks[0][1])
-    cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
-    if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
-    fetched = fetch_base(c, rpath)
-    if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
-        die(f"git fetch origin {c['base_branch']} failed in {rpath}, so the tests could run on old code; not closing {key}: {' '.join(fetched.stderr.split())[-200:]}\nFix that, then {retry}.")
-    sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))   # your checkout only: the tests run on ref
-    ref = base_ref(c, rpath)
-    if ref != c["base_branch"]:   # work merged and marked --merged but never pushed would close untested
-        base = c["base_branch"]
-        count = lambda span: int(sh(["git", "rev-list", "--count", span], cwd=rpath).stdout)
-        ahead = count(f"{ref}..{base}")
-        if ahead:
-            fix = (f"They have diverged: compare with git log {ref}..{base}. If origin already has the work, keep a copy (git branch {base}-backup) and git reset --keep {ref}; if not, merge it on origin."
-                   if count(f"{base}..{ref}") else f"Push them (git push origin {base}) or move them to another branch.")
-            die(f"{ahead} commit(s) on your {base} in {rpath} are not on origin, so they would not be tested; not closing {key}.\n{fix}\nThen {retry}.")
-    print(f"running {test_cmd} on {rname} {ref}…", flush=True)
-    status, tail = close_gate(c, rname, rpath, test_cmd)
-    if status != "green": print(tail[-2000:]); die(f"{ref} is {status}; not closing {key}")
+    gate_repos = []   # each repo among the subtasks that are not withdrawn, in the order they first appear (#59)
+    for t, spec, st in tasks:
+        if st.get("state") == "withdrawn": continue
+        info = repo_for(c, spec)
+        if info[0] not in [g[0] for g in gate_repos]: gate_repos.append(info)
+    if not gate_repos: gate_repos = [repo_for(c, tasks[0][1])]
+    several = len(gate_repos) > 1
+    for rname, rpath, test_cmd, _ in gate_repos:
+        cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
+        if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
+        fetched = fetch_base(c, rpath)
+        if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
+            die(f"git fetch origin {c['base_branch']} failed in {rpath}, so the tests could run on old code; not closing {key}: {' '.join(fetched.stderr.split())[-200:]}\nFix that, then {retry}.")
+        sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))   # your checkout only: the tests run on ref
+        ref = base_ref(c, rpath)
+        if ref != c["base_branch"]:   # work merged and marked --merged but never pushed would close untested
+            base = c["base_branch"]
+            count = lambda span: int(sh(["git", "rev-list", "--count", span], cwd=rpath).stdout)
+            ahead = count(f"{ref}..{base}")
+            if ahead:
+                fix = (f"They have diverged: compare with git log {ref}..{base}. If origin already has the work, keep a copy (git branch {base}-backup) and git reset --keep {ref}; if not, merge it on origin."
+                       if count(f"{base}..{ref}") else f"Push them (git push origin {base}) or move them to another branch.")
+                die(f"{ahead} commit(s) on your {base} in {rpath} are not on origin, so they would not be tested; not closing {key}.\n{fix}\nThen {retry}.")
+        print(f"running {test_cmd} on {rname} {ref}…", flush=True)
+        status, tail = close_gate(c, rname, rpath, test_cmd)
+        if status != "green": print(tail[-2000:]); die(f"{rname + ' ' if several else ''}{ref} is {status}; not closing {key}")
+    rname, rpath, test_cmd, _ = gate_repos[0]   # the audit is written into the first repo, as before
+    tested = "; ".join(f"{cmd} green on {name} {c['base_branch']}" for name, _, cmd, _ in gate_repos) if several else f"{test_cmd} green on {c['base_branch']}"
     prs = [st.get("pr_url") for t, s, st in tasks if st.get("pr_url")]
     wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
     def closing(prs):
         """The closing comment with secrets masked, not yet redacted."""
-        body = f"{len(tasks) - len(wd)} subtask(s) merged; {test_cmd} green on {c['base_branch']}.\n" + "\n".join(f"- {p}" for p in prs)
+        body = f"{len(tasks) - len(wd)} subtask(s) merged; {tested}.\n" + "\n".join(f"- {p}" for p in prs)
         if wd:
             logged = next((x for x in reversed((load(wd[0], "state.json") or {}).get("round_log", [])) if x.get("outcome") == "withdrawn"), {})
             why = reason or logged.get("reason", "")   # recorded by an earlier close that was approved but did not merge
