@@ -116,7 +116,7 @@ class CloseGateTest(ReviewCase):
         def gate(cmd, cwd): seen.append(Path(cwd)); raise Stop
 
         tid = self.tid; f = self.forge
-        f.save(tid, "state.json", {"state": "approved", "worktree": str(self.worktree)})
+        f.save(tid, "state.json", {"state": "approved", "merged": True, "worktree": str(self.worktree)})
         with mock.patch.object(f, "run_gate", gate), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
                 contextlib.suppress(Stop):
             f._close(self.c, "7", [(tid, {"id": tid, "goal": "g", "owner": False}, f.load(tid, "state.json"))], None, None, {}, lambda: None, "retry")

@@ -165,9 +165,101 @@ class WaitForTheMergeTest(DependencyCase):
         self.assertNotIn("auth switch", self.pr_views[0]); self.assertIn("gh auth token --user someone", self.pr_views[0])
 
 
+class CloseNeedsTheMergeTest(DependencyCase):
+    """forge ticket close counts a subtask as merged only when its code is in the base branch, with a PR or without (issue 54)."""
+
+    def setUp(self):
+        super().setUp()
+        f = self.forge; self.c["audit"] = False; self.closed = []
+        inner = f.sh
+
+        def fake_sh(cmd, *a, **k):
+            if "gh issue close" in (cmd if isinstance(cmd, str) else " ".join(cmd)):
+                self.closed.append(cmd); return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return inner(cmd, *a, **k)
+        for p in (mock.patch.object(f, "sh", fake_sh), mock.patch.object(f, "close_gate", lambda *a: ("green", "")),
+                  mock.patch("builtins.input", lambda *a: "y")):
+            p.start(); self.addCleanup(p.stop)
+        self.git("checkout", "-q", "-b", "feat/7-api"); (self.repo / "api.txt").write_text("api\n")
+        self.git("add", "."); self.git("commit", "-q", "-m", "api"); self.git("checkout", "-q", "main")
+        self.task("7", "api", "approved", branch="feat/7-api", repo_path=str(self.repo), merged=False)
+
+    def close(self):
+        """What it printed, and whether it refused."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try: self.forge.ticket_close(self.c, "7")
+            except SystemExit as e: return out.getvalue() + str(e), True
+        return out.getvalue(), False
+
+    def assert_refused(self):
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("7--api", out); self.assertIn("--merged", out)
+        self.assertEqual(self.closed, []); self.assertFalse((self.tmp / "tickets" / "7.closed").exists())
+
+    def test_a_plain_commit_holds_the_close_back_until_it_is_merged(self):
+        self.assert_refused()
+        self.git("merge", "-q", "--squash", "feat/7-api"); self.git("commit", "-q", "-m", "api (squashed)"); self.git("push", "-q")
+        out, refused = self.close()
+        self.assertFalse(refused, out); self.assertEqual(len(self.closed), 1)
+
+    def test_marked_merged_by_hand_it_closes_and_owner_and_withdrawn_steps_do_not_hold_it_back(self):
+        self.task("7", "device", "approved", owner=True)
+        self.task("7", "old", "withdrawn", owner=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.forge.cmd_approve(["7--api", "--merged"])
+        out, refused = self.close()
+        self.assertFalse(refused, out); self.assertEqual(len(self.closed), 1)
+
+    def test_a_repo_folder_that_is_gone_refuses_instead_of_crashing(self):
+        self.forge.set_state("7--api", "approved", repo_path=str(self.tmp / "moved"))
+        self.assert_refused()
+
+
+    def rework(self):
+        """A second commit on the branch, as after reject, rework and approve again."""
+        self.git("checkout", "-q", "feat/7-api"); (self.repo / "api.txt").write_text("api\nreworked\n")
+        self.git("commit", "-q", "-a", "-m", "rework"); self.git("checkout", "-q", "main")
+
+    def squash(self, ref="feat/7-api"):
+        self.git("merge", "-q", "--squash", ref); self.git("commit", "-q", "-m", "squashed"); self.git("push", "-q")
+
+    def test_a_branch_of_two_commits_squashed_into_one_counts_as_merged(self):
+        self.rework(); self.squash()
+        self.task("7", "web", "queued", ["api"]); self.tick()
+        self.assertEqual(self.started, ["7--web"])
+        self.forge.set_state("7--web", "withdrawn")
+        out, refused = self.close()
+        self.assertFalse(refused, out); self.assertEqual(len(self.closed), 1)
+
+    def test_a_branch_merged_only_in_part_is_refused(self):
+        self.rework(); self.squash("feat/7-api~1")
+        self.assert_refused()
+
+    def test_a_github_that_does_not_answer_is_not_reported_as_not_merged(self):
+        self.forge.set_state("7--api", "approved", pr_url=PR); self.pr_state = ""
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("could not check", out); self.assertNotIn("not merged into", out)
+        self.assertEqual(self.closed, [])
+
+    def test_an_origin_that_cannot_be_read_is_not_reported_as_not_merged(self):
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("could not check", out); self.assertNotIn("not merged into", out)
+        self.assertEqual(self.closed, [])
+
+
 class NextStepTest(DependencyCase):
     def next(self):
         return self.forge.next_step(self.c, list(self.forge.all_tasks()))
+
+    def test_it_says_what_to_merge_before_a_ticket_can_close(self):
+        self.task("7", "api", "approved", branch="feat/7-api", merged=False)
+        self.task("7", "device", "approved", owner=True)
+        out = self.next()
+        self.assertIn("merge", out); self.assertIn("feat/7-api", out); self.assertNotIn("7--device", out)
+        self.forge.set_state("7--api", "approved", merged=True)
+        self.assertIn("ticket 7 complete", self.next())
 
     def test_it_names_the_pr_not_another_tickets_owner_step(self):
         self.task("41", "device", "owner", owner=True)

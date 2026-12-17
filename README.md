@@ -179,11 +179,11 @@ In `forge.json` set `repos` (each with a `path` and `test_cmd`), `tracker` and `
 
 ## What do I do now?
 
-`forge status` ends with a `next:` line computed from the task states. The whole table: `needs_human` → `forge review --open`, then `forge approve <id> --merge` or `forge reject <id> --tag …`; `failed` → read `tasks/<id>/gate.log`, fix, `forge reject <id> --tag env "retry"`; `owner` → do it yourself, then `forge approve <id>`; everything of a ticket `approved` → `forge ticket close N`, then `forge next N+1`. Loop glyphs: `▶` started, `⋯` reviewing, `↺` sent back (automatic), `●` yours, `✗` failed. Only `●` and `✗` need you.
+`forge status` ends with a `next:` line computed from the task states. The whole table: `needs_human` → `forge review --open`, then `forge approve <id> --merge` or `forge reject <id> --tag …`; `failed` → read `tasks/<id>/gate.log`, fix, `forge reject <id> --tag env "retry"`; `owner` → do it yourself, then `forge approve <id>`; everything of a ticket `approved` and merged → `forge ticket close N`, then `forge next N+1`. Loop glyphs: `▶` started, `⋯` reviewing, `↺` sent back (automatic), `●` yours, `✗` failed. Only `●` and `✗` need you.
 
 ## One command per ticket
 
-`forge next KEY` runs refine → tech-lead answers (you confirm each) → re-refine → accept → plan → tech-lead answers to planner questions → revised plan, and stops at the one gate that is yours: `forge plan approve KEY`. It also stops whenever a question needs a decision only you can make (a secret, money, scope). After approval the loop does the rest; `forge approve <task> --merge` squash-merges the PR and pulls main; `forge ticket close KEY` checks every subtask is approved, runs the repo's test command on main, and closes the issue with the PR list.
+`forge next KEY` runs refine → tech-lead answers (you confirm each) → re-refine → accept → plan → tech-lead answers to planner questions → revised plan, and stops at the one gate that is yours: `forge plan approve KEY`. It also stops whenever a question needs a decision only you can make (a secret, money, scope). After approval the loop does the rest; `forge approve <task> --merge` squash-merges the PR and pulls main; `forge ticket close KEY` checks every subtask is approved and merged, runs the repo's test command on main, and closes the issue with the PR list.
 
 ## Design rules the pipeline enforces
 
@@ -234,7 +234,7 @@ forge reject <id> --tag defect "why"   # back to the worker; tags: defect|spec|s
 forge next 42                       # refine → answers → plan, stops at plan approve
 forge approve <id> --merge          # commit, push, PR, squash-merge, pull main
 forge approve <id> --merged         # you merged it outside forge: releases the tasks waiting on it
-forge ticket close 42               # all subtasks approved → test main → close issue
+forge ticket close 42               # all subtasks approved and merged → test main → close issue
 forge clean --done                  # drop worktrees of approved tasks
 forge status --digest               # posts the Slack digest (hourly cron for a "standup")
 forge finance report --post         # weekly cron: spend + run-cost report

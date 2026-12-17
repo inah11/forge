@@ -1133,10 +1133,14 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
                 print(f"{t}: withdrawn, acceptance moved to {superseded_by}")
     open_ = [t for t, s, st in tasks if st.get("state") not in ("approved", "withdrawn")]
     if open_: die(f"not all subtasks approved: {', '.join(open_)}" + ("" if superseded_by else "; an owner step whose criterion is withdrawn closes with forge ticket close KEY --superseded-by NEW --reason \"...\""))
-    for t, s, st in tasks:   # PRs merged by hand on GitHub: ask gh rather than trusting the flag
-        if st.get("pr_url") and not st.get("merged"): check_merged(c, t, st)
-    unmerged = [t for t, s, st in tasks if st.get("pr_url") and not st.get("merged")]
-    if unmerged: die(f"PRs not merged yet: {', '.join(unmerged)}")
+    unmerged, unchecked = [], []
+    for t, s, st in tasks:   # merged by hand since? ask rather than trust the flag; an owner step has no forge commit to look for
+        if st["state"] == "withdrawn" or (s.get("owner") and not st.get("pr_url")): continue
+        try:
+            if not check_merged(c, t, st): unmerged.append(f"{t} ({st.get('pr_url') or 'branch ' + str(st.get('branch'))})")
+        except (OSError, CannotCheck) as e: unchecked.append(f"{t}: {e}")
+    if unchecked: die(f"could not check whether these are merged, so nothing is closed: {'; '.join(unchecked)}. Fix that and close again (a subtask without a PR that you know is merged: forge approve <id> --merged)")
+    if unmerged: die(f"not merged into {c['base_branch']} yet: {', '.join(unmerged)}. Merge and close again; if the code is already there and forge cannot see it: forge approve <id> --merged")
     rname, rpath, test_cmd, _ = repo_for(c, tasks[0][1])
     cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
     if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
@@ -2155,6 +2159,9 @@ def waiting_on(tid, tasks=None):
 class FetchFailed(RuntimeError):
     """origin could not be read: the task stays queued and the next tick tries again."""
 
+class CannotCheck(RuntimeError):
+    """Whether the work is merged could not be found out, which is not the same as "it is not"."""
+
 def pr_state(c, url):
     """OPEN, MERGED or CLOSED as GitHub says it; "" when it did not answer. The token is passed for this call only: the loop asks
     every tick, and gh auth switch would change the account you use in your own terminal."""
@@ -2164,17 +2171,27 @@ def pr_state(c, url):
 
 def check_merged(c, tid, st):
     """Whether an approved task's work is in the base branch; recorded in its state. A PR is asked about on GitHub. A plain commit is
-    looked for in origin's base branch by content (git cherry also sees a squash merge; edits made before merging defeat it:
-    forge approve <id> --merged says so by hand)."""
+    looked for in origin's base branch by content, commit by commit and then as one commit (a squash merge of several); edits made
+    before merging defeat it: forge approve <id> --merged says so by hand. CannotCheck: GitHub or origin could not be read."""
     if st.get("merged"): return True
     if st.get("pr_url"):
-        landed = pr_state(c, st["pr_url"]) == "MERGED"
+        said = pr_state(c, st["pr_url"])
+        if not said: raise CannotCheck(f"GitHub did not answer about {st['pr_url']} (check the network and gh auth status)")
+        landed = said == "MERGED"
     else:
         rpath, branch = st.get("repo_path") or c["repo"], st.get("branch")
         if not branch: return False
-        sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False, env=git_env(c))
-        r = sh(["git", "cherry", base_ref(c, rpath), branch], cwd=rpath, check=False)
+        fetched = sh(["git", "fetch", "--quiet", "origin", c["base_branch"]], cwd=rpath, check=False, env=git_env(c))
+        base = base_ref(c, rpath)
+        r = sh(["git", "cherry", base, branch], cwd=rpath, check=False)
         landed = r.returncode == 0 and not any(l.startswith("+") for l in r.stdout.splitlines())
+        if not landed and r.returncode == 0:   # several commits squashed into one: compare the branch's whole change as one commit
+            fork = sh(["git", "merge-base", base, branch], cwd=rpath, check=False).stdout.strip()
+            who = {f"GIT_{a}_{k}": v for a in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "forge"), ("EMAIL", "forge@localhost"))}
+            one = sh(["git", "commit-tree", f"{branch}^{{tree}}", "-p", fork, "-m", "squash check"], cwd=rpath, check=False, env={**os.environ, **who})
+            landed = one.returncode == 0 and sh(["git", "cherry", base, one.stdout.strip()], cwd=rpath, check=False).stdout.startswith("-")
+        if not landed and fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
+            raise CannotCheck(f"git fetch origin failed in {rpath}: {' '.join(fetched.stderr.split())[-200:]}")
     if landed:
         if (load(tid, "state.json") or {}).get("state") != st["state"]: return False   # rejected while this was asking: that decision stands
         set_state(tid, st["state"], merged=True); st["merged"] = True
@@ -3513,7 +3530,11 @@ def next_step(c, rows):
         return f"{len(queued)} queued, all blocked on a dependency that is not approved or not merged yet (see the note column; one merged by hand without a forge PR: forge approve <id> --merged)."
     tickets = {s.get("jira") for _, s, _ in rows if s.get("jira")}
     done = [k for k in sorted(tickets, key=lambda x: (len(x), x)) if all(st["state"] in ("approved", "withdrawn") for _, s, st in rows if s.get("jira") == k) and not (ROOT / "tickets" / f"{k}.closed").exists()]
-    if done: return f"ticket {done[-1]} complete: forge ticket close {done[-1]}, then forge next <next issue number>"
+    if done:
+        left = [f"{t} ({st.get('pr_url') or 'branch ' + str(st.get('branch'))})" for t, s, st in rows
+                if s.get("jira") == done[-1] and st["state"] == "approved" and not st.get("merged") and (st.get("pr_url") or not s.get("owner"))]
+        if left: return f"ticket {done[-1]} is approved: merge what is still open ({', '.join(left)}), then forge ticket close {done[-1]}"
+        return f"ticket {done[-1]} complete: forge ticket close {done[-1]}, then forge next <next issue number>"
     return "nothing waiting; forge next <issue number> to start a ticket"
 
 def pick_next():
@@ -3826,7 +3847,7 @@ Sends the task back. defect = code wrong (false accept if the tech lead had appr
 --repo NAME moves the task to another mapped repo (its files turned out to live there): the old worktree and branch are dropped and it starts fresh in the new repo.""",
   "ticket": """forge ticket KEY | close KEY
 ticket KEY     fetch the issue (title, body, comments) into tickets/KEY.md
-close KEY      when every subtask is approved: verifies each PR merged, runs the repo's tests on main, closes the issue with the PR list. Nothing else closes issues.
+close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the repo's tests on main, closes the issue with the PR list. Nothing else closes issues.
 close KEY --superseded-by NEW --reason "..."
                same, but owner steps still open (no PR) are withdrawn: their acceptance criterion moved to issue NEW. The audit and the closing comment record the reason. Worker subtasks must still be approved.""",
   "clean": "forge clean <id> | --done\nRemoves worktrees (and branches if not approved). --done cleans every approved task. Safe after a merge.",
