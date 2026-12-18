@@ -2,11 +2,34 @@
 
 Ten agents write the code. One human says yes or no.
 
-forge runs parallel Claude Code workers on a personal Claude subscription (no API key) against a ticket tracker: a refiner that refuses unready tickets, a planner, a tech-lead agent that answers questions and reviews every diff with a different model from the one that wrote it, a guard hook that keeps agents away from git, and an audit log committed into the repo when a ticket closes. You are the only committer.
+[![A forge run, from issue to merged code](docs/forge-demo.gif)](https://github.com/inah11/forge-demo/issues/1)
 
-Quick start: [install](#install-once-per-machine), `forge login`, then `forge next <issue>`.
+*A real run, sped up: about 20 minutes from issue to closed ticket. [inah11/forge-demo#1](https://github.com/inah11/forge-demo/issues/1) has every PR, review comment and the audit log.*
 
-Parallel Claude Code workers. One human committer. Portable: clone it, point `forge.json` at your repos, run `forge init`.
+What happens in the demo:
+
+1. `forge next 1 --auto`: a refiner checks that the issue is ready, and a planner splits it into three subtasks, each with named tests.
+2. `forge plan approve 1`, then `forge loop`: each subtask goes to a Claude Code worker in its own git worktree. The tests run, then a tech lead on a different model reviews the diff. The second subtask's first attempt is rejected, because one of its tests passed before the change, and a stronger model reworks it.
+3. `forge approve <id> --merge`: you read each diff and merge it, as yourself.
+4. `forge ticket close 1`: the tests run on the merged code, an audit log and a plain-words tutorial are committed to the repo, and the issue closes with its PR list.
+
+## Why forge
+
+- **Your Claude subscription, no API key.** Workers are Claude Code runs on a Claude login that forge keeps for itself.
+- **No model reviews its own work.** Every diff is reviewed by a different model, one tier above the worker where there is one (opus work is reviewed by sonnet and always comes to you). A rejection sends the work back, one tier up.
+- **Tests first, enforced at review.** The planner names a test for every production file. The reviewer rejects work that does not show the test failing before it passes; it is a model's judgement, so read the diff.
+- **Sandboxed.** Agents' commands and the test gate cannot read your home folder, reach hosts you have not listed, or see your credentials. Attacks on this are kept as tests (`tests/test_attack_*.py`).
+- **You are the only committer.** Agents cannot commit, push or open a PR. forge commits, as you, only the diff you were shown, and each closed ticket leaves an audit log in the repo.
+
+## Quick start
+
+[Install](#install-once-per-machine) (it needs Claude Code, git, Python 3, Node/npm for the sandbox, and `gh` or `twg` for the tracker), then:
+
+```
+forge login             # forge's own Claude login
+forge doctor            # checks the setup and says how to fix what is missing
+forge next <issue>      # refine and plan; then forge plan approve <issue> and forge loop
+```
 
 ## What it does
 
@@ -173,7 +196,7 @@ git clone https://github.com/inah11/forge.git && cd forge
 export PATH="$PWD/bin:$PATH"
 ```
 
-You need Claude Code, git, Python 3 and, for the GitHub tracker, `gh`.
+You need Claude Code, git, Python 3, Node/npm (for `srt`, the sandbox runtime that `install.sh` offers to install) and, for the GitHub tracker, `gh`. Then `forge login` and `forge doctor`.
 
 In `forge.json` set `repos` (each with a `path` and `test_cmd`), `tracker` and `identity`, replacing the example values. Also there: `lint_cmd`, `allowed_bash` (prefix patterns the workers may run), `max_workers` (3 is right for one Max seat), `plans_dir` (where plans live, outside any repo), `models` (per-role/tier; aliases `opus|sonnet|haiku` or full model ids), `slack_webhook` (optional).
 
