@@ -251,6 +251,7 @@ forge plan approve 41               # creates tasks; workers may now start
 forge plan list                     # all plans and status
 forge loop --every 120              # leave running in a tmux pane (or cron: */5 * * * * forge run)
 forge status                        # one line per task
+forge watch                         # the same table, live, until Ctrl-C
 forge review --open                 # next item for you; opens worktree + summary + findings in VS Code
 forge approve <id> -m "msg" --pr    # YOUR commit, pushed, PR opened via gh if present
 forge reject <id> --tag defect "why"   # back to the worker; tags: defect|spec|style|env

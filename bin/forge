@@ -25,6 +25,7 @@
   forge run                       one scheduler tick: reap, review, start workers
   forge loop [--every 120]        run ticks forever (foreground)
   forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row; closed tickets collapsed unless --all
+  forge watch [--every N] [--all]   live view of the status table, repainted every N seconds (default 5) until Ctrl-C
   forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the worktree in your editor
   forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself)
   forge reject <id> "<reason>"    send back to the worker for rework
@@ -34,7 +35,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import contextlib, difflib, errno, hashlib, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
+import contextlib, difflib, errno, hashlib, io, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3461,16 +3462,20 @@ def plan_order(c):
                 except Exception: pass
     return out
 
+def one_line(text):
+    """Agent-written text on one line: a newline in it could start a fake row or a fake `next:` line."""
+    return " ".join(str(text).split())
+
 def status_note(tid, spec, st, tasks):
     """One short phrase per row: what the row is waiting for, or what you do about it."""
     s = st["state"]
     if s == "queued":
         unmet = [f"{d.split('--', 1)[-1]} ({'PR ' if tasks[d][1].get('pr_url') and why == 'not merged' else ''}{why})" for d, why in waiting_on(tid, tasks)]
-        return "after " + ", ".join(unmet) if unmet else f"retrying: {st['fetch_error'][:70]}" if st.get("fetch_error") else "ready to start"
+        return "after " + ", ".join(unmet) if unmet else f"retrying: {one_line(st['fetch_error'])[:70]}" if st.get("fetch_error") else "ready to start"
     if s == "running": return f"{st.get('model')} since {str(st.get('started',''))[11:16]}Z"
     if s == "needs_human": return "you: forge review --open"
     if s == "owner": return ("you: forge owner run " + tid) if spec.get("owner_run") else ("you: do it by hand, then forge approve " + tid)
-    if s == "failed": return ("worker: " if any(str(st.get("reason") or "").startswith(k) for k in ("wrong repo", "already done", "blocked", "needs decision", "unknown")) else "env: ") + str(st.get("reason") or "")[:70]
+    if s == "failed": return ("worker: " if any(str(st.get("reason") or "").startswith(k) for k in ("wrong repo", "already done", "blocked", "needs decision", "unknown")) else "env: ") + one_line(st.get("reason") or "")[:70]
     if s == "approved": return "merged" if st.get("merged") else ("PR open" if st.get("pr_url") else "committed")
     if s == "withdrawn": return f"superseded by #{st.get('superseded_by')}"
     return ""
@@ -3499,7 +3504,7 @@ def cmd_status(args):
             if st.get("state") == "withdrawn": wdn[k] = wdn.get(k, 0) + 1
             continue
         rv = load(tid, "review.json") or {}
-        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {rv.get('risk') or '-':6} {spec['goal'][:44]:44}  {status_note(tid, spec, st, tasks)}")
+        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {rv.get('risk') or '-':6} {one_line(spec['goal'])[:44]:44}  {status_note(tid, spec, st, tasks)}")
     print(f"{'state':12} {'task (ticket--subtask, plan order)':{W}} {'repo':8} {'cx/model':10} {'rework/red':10} {'risk':6} {'goal':44}  note")
     print("\n".join(lines) or "(no tasks)")
     for k, n in sorted(hidden.items(), key=lambda x: (len(x[0]), x[0])): print(f"{'closed':12} {k:{W}} {n - wdn.get(k, 0)} subtask(s) approved and merged" + (f", {wdn[k]} withdrawn" if wdn.get(k) else "") + "; issue closed (--all shows them)")
@@ -3527,7 +3532,7 @@ def next_step(c, rows):
     waiting, failed, owner, queued, running = by("needs_human"), by("failed"), by("owner"), by("queued"), by("running")
     if waiting: return f"forge review --open   ({len(waiting)} waiting: {', '.join(waiting[:3])}{'…' if len(waiting) > 3 else ''}) then forge approve <id> --merge | forge reject <id> --tag …"
     if failed:
-        st0 = next(st for t, _, st in rows if t == failed[0]); why = st0.get("reason") or ""
+        st0 = next(st for t, _, st in rows if t == failed[0]); why = one_line(st0.get("reason") or "")
         return f"{failed[0]} failed ({why[:70]}). " + failed_next(c, failed[0], st0)
     tasks = {t: (s, st) for t, s, st in rows}
     waits = {t: waiting_on(t, tasks) for t in queued}
@@ -3554,6 +3559,42 @@ def next_step(c, rows):
         if left: return f"ticket {done[-1]} is approved: merge what is still open ({', '.join(left)}), then forge ticket close {done[-1]}"
         return f"ticket {done[-1]} complete: forge ticket close {done[-1]}, then forge next <next issue number>"
     return "nothing waiting; forge next <issue number> to start a ticket"
+
+WATCH_COLOR = {"needs_human": "31", "failed": "31", "owner": "33", "running": "36", "approved": "32"}
+
+def watch_frame(c, show_all=False, color=False):
+    """One repaint of `forge watch`: a header line, then the status table. Everything in it that agents wrote is untrusted, so the
+    whole text goes through reveal_chars (control characters shown as <U+XXXX>) before forge adds its own colour."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): cmd_status(["--all"] if show_all else [])
+    lv = ROOT / "logs" / "loop.version"
+    try: loop = pid_alive(int(lv.read_text().split()[1]))
+    except (OSError, IndexError, ValueError): loop = False
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    spend = sum(r["cost_usd"] for r in ledger_rows() if r["t"][:10] == today)
+    head = f"forge watch  {datetime.now():%H:%M:%S}  loop {'running' if loop else 'not running'}  spend today {spend:.2f} USD notional  (Ctrl-C quits)"
+    lines = reveal_chars(buf.getvalue()).splitlines()
+    if color:
+        for i, ln in enumerate(lines):
+            w = ln[:12].strip()
+            if w in WATCH_COLOR and ln[12:13] == " ": lines[i] = f"\x1b[{WATCH_COLOR[w]}m{ln[:12]}\x1b[0m{ln[12:]}"
+    return "\n".join([head] + lines)
+
+def cmd_watch(args):
+    """forge watch [--every N] [--all]: repaint the status table until Ctrl-C."""
+    every = 5
+    if "--every" in args:
+        try: every = int(args[args.index("--every") + 1])
+        except (IndexError, ValueError): every = 0
+        if every < 1: die("forge watch --every N: N is whole seconds, 1 or more")
+    show_all, c = "--all" in args, cfg()
+    if not sys.stdout.isatty(): print(watch_frame(c, show_all)); return
+    color = "NO_COLOR" not in os.environ
+    try:
+        while True:
+            print("\x1b[H" + watch_frame(c, show_all, color).replace("\n", "\x1b[K\n") + "\x1b[K\n\x1b[J", end="", flush=True)
+            time.sleep(every)
+    except KeyboardInterrupt: print()
 
 def pick_next():
     for tid, spec, st in all_tasks():
@@ -3846,6 +3887,8 @@ Runs ticks forever in the foreground (Ctrl-C stops). Each tick: reap finished wo
 Restart it only when a drop changes loop code or model tiers; prompts, status, next and plan changes never need it.
 Do not start it before you have checked the repo column after plan approve.""",
   "run": "forge run\nOne tick by hand: exactly what the loop would do now, once.",
+  "watch": """forge watch [--every N] [--all]
+A live terminal view: repaints the forge status table every N seconds (default 5) under a header with the time, whether the loop is running and today's notional agent spend, until Ctrl-C. needs_human and failed rows are red, owner yellow, running cyan, approved green (off with NO_COLOR, or when output is not a terminal; then it prints one frame and exits). Read-only: to act, use the commands in the next: line. Text agents wrote is shown with control characters as <U+XXXX>, and a newline in it is folded to a space.""",
   "status": """forge status [--all] [--legend] [--digest]
 Tasks grouped by ticket in plan order with a note per row (what it waits for, or what you do). Closed tickets collapse to one line; --all expands them. Ends with next: the one thing to do now. --legend explains the columns. --digest also posts a summary to Slack.""",
   "review": """forge review [id] [--open] [--diff] [--no-prompt] [--refresh]
