@@ -2,6 +2,12 @@
 
 Ten agents write the code. One human says yes or no.
 
+![forge tui: the task list, one task's detail with the worker's summary and the tech lead's findings, and the key help](docs/forge-tui.gif)
+
+*`forge tui`, the read-only dashboard. The tasks, summaries and findings are from a real run ([inah11/forge-demo#1](https://github.com/inah11/forge-demo/issues/1)), with task states rewound to mid-run for the recording; the loop badge and spend are not real.*
+
+## A run, from issue to merged code
+
 [![A forge run, from issue to merged code](docs/forge-demo.gif)](https://github.com/inah11/forge-demo/issues/1)
 
 *A real run, sped up: about 20 minutes from issue to closed ticket. [inah11/forge-demo#1](https://github.com/inah11/forge-demo/issues/1) has every PR, review comment and the audit log.*
@@ -29,6 +35,7 @@ What happens in the demo:
 forge login             # forge's own Claude login
 forge doctor            # checks the setup and says how to fix what is missing
 forge next <issue>      # refine and plan; then forge plan approve <issue> and forge loop
+forge tui               # watch the tasks full-screen (another terminal)
 ```
 
 ## What it does
