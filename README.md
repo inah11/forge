@@ -251,6 +251,7 @@ forge plan approve 41               # creates tasks; workers may now start
 forge plan list                     # all plans and status
 forge loop --every 120              # leave running in a tmux pane (or cron: */5 * * * * forge run)
 forge status                        # one line per task
+forge tui                           # the same tasks full-screen, live and read-only; ? lists the keys
 forge review --open                 # next item for you; opens worktree + summary + findings in VS Code
 forge approve <id> -m "msg" --pr    # YOUR commit, pushed, PR opened via gh if present
 forge reject <id> --tag defect "why"   # back to the worker; tags: defect|spec|style|env
@@ -270,6 +271,7 @@ forge finance report --post         # weekly cron: spend + run-cost report
 ```
 forge.json            config
 bin/forge             the CLI (python3, stdlib only)
+forge/tui.py          the dashboard (forge tui; curses, stdlib only); docs/tui-design.md is its spec
 bin/guard.py          PreToolUse hook that keeps agents off git
 prompts/              refiner planner worker tech-lead + discover-{product,architect,qa,finance,challenger}.md
 finance/ledger.jsonl  every agent run: role, model, tokens, notional cost

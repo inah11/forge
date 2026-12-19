@@ -12,7 +12,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: compile
-        run: python3 -m py_compile bin/forge bin/guard.py
+        run: python3 -m py_compile bin/forge bin/guard.py forge/tui.py
       - name: unit tests
         run: python3 -m unittest discover -s tests -v
       - name: guard blocks git writes

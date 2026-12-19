@@ -25,6 +25,7 @@
   forge run                       one scheduler tick: reap, review, start workers
   forge loop [--every 120]        run ticks forever (foreground)
   forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row; closed tickets collapsed unless --all
+  forge tui                       full-screen dashboard of the tasks, what they wait for and what to do next; read-only, ? lists the keys
   forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the worktree in your editor
   forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself)
   forge reject <id> "<reason>"    send back to the worker for rework
@@ -34,7 +35,7 @@
   forge doctor [check ...]        environment preflight with a fix per failure (tools account loop repos android_device local_server docker)
   forge help [command]            long-form help; also forge <command> --help
 """
-import contextlib, difflib, errno, hashlib, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
+import contextlib, difflib, errno, hashlib, importlib.util, json, os, random, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time, unicodedata, urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -3555,6 +3556,60 @@ def next_step(c, rows):
         return f"ticket {done[-1]} complete: forge ticket close {done[-1]}, then forge next <next issue number>"
     return "nothing waiting; forge next <issue number> to start a ticket"
 
+def load_tui():
+    """forge/tui.py, the dashboard. It sits beside bin/ and is loaded only when asked for, so every other command is still one file."""
+    p = Path(__file__).resolve().parent.parent / "forge" / "tui.py"
+    if not p.exists(): die(f"{p} is missing: this copy of forge has no dashboard; update the whole folder, not only bin/")
+    spec = importlib.util.spec_from_file_location("forge_tui", p); tui = importlib.util.module_from_spec(spec); spec.loader.exec_module(tui)
+    tui.hidden_char = hidden_char; return tui
+
+def clock(t):
+    """A stored UTC time as local HH:MM."""
+    try: return datetime.strptime(str(t), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).astimezone().strftime("%H:%M")
+    except ValueError: return "--:--"
+
+def dashboard_data(c, detail=None):
+    """What forge tui shows, as plain values read from disk. `detail` is the task whose full summary to read. Text agents wrote is passed on
+    raw, under goal, reason, review, findings and summary: the dashboard shows its control characters as <U+XXXX>."""
+    order, all_rows = plan_order(c), all_tasks(); states = {t: (s, st) for t, s, st in all_rows}
+    def key(row):
+        k = str(row[1].get("ticket") or row[0].split("--")[0]); sub = row[0].split("--", 1)[-1]
+        return ((len(k), k), order.get(k, {}).get(sub, 999), sub)
+    tasks = []
+    for tid, spec, st in sorted(all_rows, key=key):
+        rv, d, s = load(tid, "review.json"), task_dir(tid), st["state"]; why = str(st.get("reason") or "")
+        hist = []
+        for x in st.get("history", []):
+            if not hist or hist[-1][1] != x["state"]: hist.append((clock(x["t"]), x["state"]))
+        stuck = str(st.get("fetch_error") or "") if s == "queued" else ""
+        kind = next((k for k in ("wrong repo", "already done", "blocked", "needs decision") if why.startswith(k)), None)
+        rv = rv if isinstance(rv, dict) else {}   # an agent wrote it: use a value only when it has the expected type
+        verdict = {"APPROVE": "approve", "REJECT": "reject"}.get(str(rv.get("verdict")), "")
+        found = rv.get("findings") if isinstance(rv.get("findings"), list) else []
+        risk, cx = str(rv.get("risk")), str(spec.get("complexity") or "medium")
+        tasks.append({"id": tid, "ticket": key((tid, spec, st))[0][1], "state": s, "repo": str(spec.get("repo") or "-"), "cx": cx[:3] if cx in ("low", "medium", "high") else "-",
+                      "model": str(st.get("model") or "-"), "rounds": int(st.get("rounds") or 0), "red": int(st.get("red_rounds") or 0),
+                      "risk": risk if risk in ("low", "medium", "high") else "-", "goal": str(spec.get("goal") or ""), "reason": why if s == "failed" else stuck, "fetch_failed": bool(stuck),
+                      "failure": f"worker: {kind}, see reason" if kind else "env: see reason", "since": clock(st.get("started")) if s == "running" else "",
+                      "after": waiting_on(tid, states) if s == "queued" else [], "merged": bool(st.get("merged") or (s == "approved" and spec.get("owner"))), "pr": str(st.get("pr_url") or ""),
+                      "owner_run": bool(spec.get("owner_run")), "verdict": verdict, "not_reviewed": "" if (d / "gate.log").exists() else "tests never ran",
+                      "findings": [f"{f.get('issue')} ({f.get('severity')}, {f.get('file')}:{f.get('line')})" if isinstance(f, dict) else str(f) for f in found],
+                      "review": str(rv.get("summary_for_human") or ""), "history": hist, "no_summary": "" if (d / "worker.log").exists() else "the worker never started",
+                      "summary": (d / "summary.md").read_text(errors="replace") if tid == detail and (d / "summary.md").exists() else ""})
+    lv = ROOT / "logs" / "loop.version"
+    try: loop = pid_alive(int(lv.read_text().split()[1]))
+    except FileNotFoundError: loop = None   # never ran here (cron may run `forge run`): nothing has stopped, as in forge status
+    except (OSError, IndexError, ValueError): loop = False
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return {"time": f"{datetime.now():%H:%M}", "version": VERSION, "spend": sum(r["cost_usd"] for r in ledger_rows() if r["t"][:10] == today), "loop": loop, "loop_cmd": "forge loop",
+            "closed": [p.stem for p in (ROOT / "tickets").glob("*.closed")], "error": "", "tasks": tasks}
+
+def cmd_tui(args):
+    """forge tui: the full-screen dashboard. Read-only."""
+    if args: die("usage: forge tui   (no options; ? inside lists the keys)")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()): die("forge tui needs a terminal; forge status prints the same tasks as text")
+    load_tui().run(lambda detail: dashboard_data(cfg(), detail))
+
 def pick_next():
     for tid, spec, st in all_tasks():
         if st["state"] == "needs_human": return tid
@@ -3848,6 +3903,9 @@ Do not start it before you have checked the repo column after plan approve.""",
   "run": "forge run\nOne tick by hand: exactly what the loop would do now, once.",
   "status": """forge status [--all] [--legend] [--digest]
 Tasks grouped by ticket in plan order with a note per row (what it waits for, or what you do). Closed tickets collapse to one line; --all expands them. Ends with next: the one thing to do now. --legend explains the columns. --digest also posts a summary to Slack.""",
+  "tui": """forge tui
+A full-screen dashboard, refreshed every 2 seconds: the tasks by ticket, the selected one's goal, failure, PR and history, and the one command to run next. Enter opens a task: the worker's summary, the tech lead's findings, the history. ? lists every key, q quits.
+Read-only: it never approves, rejects or merges. Run the command in the next: line from another terminal. Needs 80x24 or more; 120x32 shows every column. NO_COLOR turns colour off. Text agents wrote shows control and invisible characters as <U+XXXX>.""",
   "review": """forge review [id] [--open] [--diff] [--no-prompt] [--refresh]
 Shows the next task waiting for you (or the one named): tech-lead verdict, risk, findings, worker summary, then waits at a prompt.
   m  approve, commit as you, push, open the PR and squash-merge (= forge approve <id> --merge)
