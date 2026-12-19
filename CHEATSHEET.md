@@ -98,7 +98,7 @@ Start: `forge loop` (foreground; leave the terminal open). Stop: Ctrl-C. It rest
 
 ## Reading status
 
-Rows are grouped by ticket and listed in the order the planner meant them to run; closed tickets collapse to one line (`--all` shows them). Columns: state, task, repo, complexity/model it ran on (`*` = opus control arm), tech-lead reject rounds/red-test rounds, tech-lead risk, goal, and a note saying what the row waits for or what you do (`after b` = blocked on subtask b; `you: ...` = your move). `forge status --legend` prints the column key. Risk `high` is forced when an opus worker was reviewed by sonnet: read that diff yourself.
+Rows are grouped by ticket and listed in the order the planner meant them to run; closed tickets collapse to one line (`--all` shows them). Columns: state, task, repo, complexity/model it ran on (`*` = opus control arm), tech-lead reject rounds/red-test rounds, tech-lead risk, goal, and a note saying what the row waits for or what you do (`after b` = blocked on subtask b; `you: ...` = your move). `forge status --legend` prints the column key. `forge tui` shows the same tasks full-screen and live, with the selected task's goal, history and findings; it is read-only, so run the command in its `next:` line from another terminal (`?` lists the keys, `q` quits). Risk `high` is forced when an opus worker was reviewed by sonnet: read that diff yourself.
 
 ## Money and measurement
 
@@ -132,5 +132,7 @@ If status looks wrong, the truth is on disk: `tasks/<id>/state.json`, `~/.forge/
 ```
 cp <new forge> ~/tools/forge/bin/forge
 chmod +x ~/tools/forge/bin/forge
+mkdir -p ~/tools/forge/forge
+cp <new forge/tui.py> ~/tools/forge/forge/tui.py
 ```
 Prompts go to `prompts/`, README and this file to the top level. The exec bit is lost on every copy; the chmod is not optional.
