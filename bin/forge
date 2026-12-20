@@ -3462,6 +3462,10 @@ def plan_order(c):
                 except Exception: pass
     return out
 
+def one_line(text):
+    """Agent-written text kept on one line: a newline in it could fake a status row or a `next:` line."""
+    return " ".join(str(text).splitlines())
+
 def status_note(tid, spec, st, tasks):
     """One short phrase per row: what the row is waiting for, or what you do about it."""
     s = st["state"]
@@ -3499,13 +3503,13 @@ def cmd_status(args):
             hidden[k] = hidden.get(k, 0) + 1
             if st.get("state") == "withdrawn": wdn[k] = wdn.get(k, 0) + 1
             continue
-        rv = load(tid, "review.json") or {}
-        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {rv.get('risk') or '-':6} {spec['goal'][:44]:44}  {status_note(tid, spec, st, tasks)}")
+        rv = load(tid, "review.json"); risk = str(rv.get("risk")) if isinstance(rv, dict) else ""   # an agent wrote it: any length or type
+        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {risk if risk in ('low', 'medium', 'high') else '-':6} {spec['goal'][:44]:44}  {status_note(tid, spec, st, tasks)}")
     print(f"{'state':12} {'task (ticket--subtask, plan order)':{W}} {'repo':8} {'cx/model':10} {'rework/red':10} {'risk':6} {'goal':44}  note")
-    print("\n".join(lines) or "(no tasks)")
+    print("\n".join(map(one_line, lines)) or "(no tasks)")
     for k, n in sorted(hidden.items(), key=lambda x: (len(x[0]), x[0])): print(f"{'closed':12} {k:{W}} {n - wdn.get(k, 0)} subtask(s) approved and merged" + (f", {wdn[k]} withdrawn" if wdn.get(k) else "") + "; issue closed (--all shows them)")
     print("\n" + "  ".join(f"{k}:{v}" for k, v in sorted(counts.items())))
-    print("next: " + next_step(c, rows))
+    print(one_line("next: " + next_step(c, rows)))
     lv = ROOT / "logs" / "loop.version"
     if lv.exists():
         v, pid, t = lv.read_text().split()
