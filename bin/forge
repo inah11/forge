@@ -1482,13 +1482,13 @@ def answer_walkthrough(questions, proposals, auto=False):
     for i, q in enumerate(questions, 1):
         n = q.get("n", i); p = proposals.get(n) or {}
         qtext = q.get("question") or q
-        print(f"\n[{i}/{len(questions)}] ({reveal(str(q.get('to', '?')))}) {reveal(str(qtext))}")
+        print(f"\n[{i}/{len(questions)}] ({squeezed(reveal(str(q.get('to', '?'))))}) {squeezed(reveal(str(qtext)))}")
         prop = p.get("answer"); prop = prop if isinstance(prop, str) else ""; empty = not prop.strip()
         if not p or (empty and not p.get("needs_human")): print("  tech lead: no proposal"); left.append((n, qtext)); continue
         tainted = bool(hidden_parts(prop))
-        if not empty: print(f"  proposed: {reveal(prop)}\n  evidence: {reveal(str(p.get('evidence')))}   confidence: {reveal(str(p.get('confidence')))}")
+        if not empty: print(f"  proposed: {squeezed(reveal(prop))}\n  evidence: {squeezed(reveal(str(p.get('evidence'))))}   confidence: {squeezed(reveal(str(p.get('confidence'))))}")
         if p.get("needs_human"):
-            print(f"  NEEDS YOU: {reveal(str(p.get('human_decision') or 'decision the tech lead cannot source'))}")
+            print(f"  NEEDS YOU: {squeezed(reveal(str(p.get('human_decision') or 'decision the tech lead cannot source')))}")
         if tainted: print("  !! the proposed answer holds hidden content (marked above as <U+...>, [HTML COMMENT: ...] or [HIDDEN MARKDOWN: ...]); it cannot be accepted")
         if auto and not tainted and not empty and not p.get("needs_human") and p.get("confidence") in ("high", "medium"):
             answers.append((n, prop)); print("  accepted (auto)"); continue
@@ -1525,9 +1525,9 @@ def print_left(key, left, props, kind):
     print(f"\nleft for you ({len(left)}):")
     for n, q in left:
         p = props.get(n) or {}
-        print(f"  {n}. {reveal(str(q))}")
-        if p.get("human_decision"): print(f"     needs: {reveal(str(p['human_decision']))}")
-        if p.get("answer"): print(f"     tech lead's draft, if you agree with it: {reveal(str(p['answer'])[:300])}")
+        print(f"  {n}. {squeezed(reveal(str(q)))}")
+        if p.get("human_decision"): print(f"     needs: {squeezed(reveal(str(p['human_decision'])))}")
+        if p.get("answer"): print(f"     tech lead's draft, if you agree with it: {squeezed(reveal(str(p['answer'])[:300]))}")
     print(f"answer one directly: forge {kind} answer {key} N \"your answer\"   (posts it and marks it answered; no agents run)")
     print(f"re-run the tech lead on what is still open: forge {kind} answer {key}")
 
@@ -1989,7 +1989,7 @@ def cmd_plan(args):
         for d in sorted(plans_dir(c).iterdir()):
             if (d / "plan.json").exists():
                 p = json.loads((d / "plan.json").read_text())
-                print(f"{p.get('_status','draft'):9} {d.name:12} {len(p.get('subtasks',[])):2} subtasks  ready={p.get('ready')}  {p.get('title','')}")
+                print(f"{p.get('_status','draft'):9} {d.name:12} {len(p.get('subtasks',[])):2} subtasks  ready={squeezed(p.get('ready'))}  {squeezed(p.get('title',''))}")
         return
     if sub == "show":
         print((plans_dir(c) / args[1] / "plan.md").read_text()); return
@@ -2032,7 +2032,7 @@ def cmd_plan(args):
                                           "plan_path": str(plans_dir(c) / key / "plan.json"), "context": prev.get("context", {}), "files_likely": st.get("files", [])})
             save(tid, "spec.json", spec)
             set_state(tid, "owner" if st.get("owner") else "queued", rounds=0, red_rounds=0); ids.append(tid)
-        for t in ids: print(f"  {t}  [{'OWNER' if load(t,'spec.json').get('owner') else load(t,'spec.json').get('complexity','medium')}]")
+        for t in ids: print(f"  {squeezed(t)}  [{'OWNER' if load(t,'spec.json').get('owner') else level(load(t,'spec.json').get('complexity','medium'))}]")
         if "--defect-in" in args:   # record the post-merge defect against the subtasks that produced it, for the false-accept count
             for t in args[args.index("--defect-in") + 1].split(","):
                 t = t if t.startswith(key) else f"{key}--{t}"
@@ -2060,11 +2060,11 @@ def cmd_plan(args):
         if plan.get("_status") == "approved": die(f"{key} already approved")
         names = list(repos(c)); warn = []
         for st in plan.get("subtasks", []):
-            if st.get("repo") and st["repo"] not in names: die(f"subtask {st['id']} names repo '{st['repo']}', which forge.json does not map ({', '.join(names)})")
+            if st.get("repo") and st["repo"] not in names: die(f"subtask {squeezed(st['id'])} names repo '{squeezed(st['repo'])}', which forge.json does not map ({', '.join(names)})")
             mine = st.get("repo") or plan.get("_repo")
             text = " ".join(str(st.get(k, "")) for k in ("goal", "steps", "files", "files_likely", "interfaces"))
             others = [n for n in names if n != mine and re.search(rf"\b([\w]+-)?{re.escape(n)}\b", text)]
-            if others: warn.append(f"  {st['id']}: assigned to {mine} but its text names {', '.join(others)}")
+            if others: warn.append(f"  {squeezed(st['id'])}: assigned to {squeezed(mine)} but its text names {', '.join(others)}")
         if warn:
             print("subtasks that may be in the wrong repo (a worker can only change the repo it is assigned to):\n" + "\n".join(warn))
             if sys.stdin.isatty() and input("approve anyway? [y/N] ").strip().lower() != "y": die("not approved; fix with forge plan revise " + key + ' "subtask X belongs in repo Y"')
@@ -2090,7 +2090,8 @@ def cmd_plan(args):
         print("next: forge status (check the repo column), then forge loop if it is not already running")
         for t in ids:
             sp = load(t, "spec.json")
-            print(f"  {t}  [OWNER: forge owner run {t} when its dependencies are approved]" if sp.get("owner") and sp.get("owner_run") else f"  {t}  [OWNER: no script; do it by hand, then forge approve {t}]" if sp.get("owner") else f"  {t}  [{sp.get('complexity','medium')} -> {'opus (control)' if sp.get('control') else model_for(c,'worker',sp.get('complexity','medium'))}]")
+            shown = squeezed(t)
+            print(f"  {shown}  [OWNER: forge owner run {shown} when its dependencies are approved]" if sp.get("owner") and sp.get("owner_run") else f"  {shown}  [OWNER: no script; do it by hand, then forge approve {shown}]" if sp.get("owner") else f"  {shown}  [{level(sp.get('complexity','medium'))} -> {'opus (control)' if sp.get('control') else model_for(c,'worker',sp.get('complexity','medium'))}]")
         return
     # default: plan a ticket — by key (fetched via Jira CLI) or by file path
     if Path(sub).exists():
@@ -2122,10 +2123,10 @@ def _plan_report(key, plan, d):
     if plan.get("questions"):
         print(f"\nPLANNER HAS {len(plan['questions'])} QUESTION(S):   → forge plan answer {key}")
         for q in plan["questions"]:
-            print(f"  ? [{q.get('to','?')}] {q.get('question')}" if isinstance(q, dict) else f"  ? {q}")
+            print(f"  ? [{squeezed(q.get('to','?'))}] {squeezed(q.get('question'))}" if isinstance(q, dict) else f"  ? {squeezed(q)}")
     print(f"\n{len(plan.get('subtasks', []))} subtask(s):")
     for st in plan.get("subtasks", []):
-        print(f"  {st['id']:30} [{st.get('complexity','medium'):6}] {len(st.get('steps',[])):2} steps  {st['goal'][:70]}")
+        print(f"  {squeezed(st['id']):30} [{level(st.get('complexity', 'medium')):6}] {len(st.get('steps',[])):2} steps  {squeezed(st['goal'])[:70]}")
 
 def cmd_add(args):
     if not args: die('usage: forge add "<goal>" --issue N --repo NAME [--accept "<check>"]...')
@@ -3466,16 +3467,24 @@ def one_line(text):
     """Agent-written text kept on one line: a newline in it could fake a status row or a `next:` line."""
     return " ".join(str(text).splitlines())
 
+def squeezed(text):
+    """one_line for text outside the table: runs of spaces go too, since a long one wraps into a line of its own."""
+    return " ".join(str(text).split())
+
+def level(value):
+    """A rating or complexity an agent wrote: shown only when it is one of the three words."""
+    return value if value in ("low", "medium", "high") else "?"
+
 def status_note(tid, spec, st, tasks):
     """One short phrase per row: what the row is waiting for, or what you do about it."""
     s = st["state"]
     if s == "queued":
         unmet = [f"{d.split('--', 1)[-1]} ({'PR ' if tasks[d][1].get('pr_url') and why == 'not merged' else ''}{why})" for d, why in waiting_on(tid, tasks)]
-        return "after " + ", ".join(unmet) if unmet else f"retrying: {st['fetch_error'][:70]}" if st.get("fetch_error") else "ready to start"
+        return "after " + ", ".join(unmet) if unmet else f"retrying: {squeezed(st['fetch_error'])[:70]}" if st.get("fetch_error") else "ready to start"
     if s == "running": return f"{st.get('model')} since {str(st.get('started',''))[11:16]}Z"
     if s == "needs_human": return "you: forge review --open"
     if s == "owner": return ("you: forge owner run " + tid) if spec.get("owner_run") else ("you: do it by hand, then forge approve " + tid)
-    if s == "failed": return ("worker: " if any(str(st.get("reason") or "").startswith(k) for k in ("wrong repo", "already done", "blocked", "needs decision", "unknown")) else "env: ") + str(st.get("reason") or "")[:70]
+    if s == "failed": return ("worker: " if any(str(st.get("reason") or "").startswith(k) for k in ("wrong repo", "already done", "blocked", "needs decision", "unknown")) else "env: ") + squeezed(st.get("reason") or "")[:70]
     if s == "approved": return "merged" if st.get("merged") else ("PR open" if st.get("pr_url") else "committed")
     if s == "withdrawn": return f"superseded by #{st.get('superseded_by')}"
     return ""
@@ -3504,7 +3513,7 @@ def cmd_status(args):
             if st.get("state") == "withdrawn": wdn[k] = wdn.get(k, 0) + 1
             continue
         rv = load(tid, "review.json"); risk = str(rv.get("risk")) if isinstance(rv, dict) else ""   # an agent wrote it: any length or type
-        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {risk if risk in ('low', 'medium', 'high') else '-':6} {spec['goal'][:44]:44}  {status_note(tid, spec, st, tasks)}")
+        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {risk if risk in ('low', 'medium', 'high') else '-':6} {squeezed(spec['goal'])[:44]:44}  {status_note(tid, spec, st, tasks)}")
     print(f"{'state':12} {'task (ticket--subtask, plan order)':{W}} {'repo':8} {'cx/model':10} {'rework/red':10} {'risk':6} {'goal':44}  note")
     print("\n".join(map(one_line, lines)) or "(no tasks)")
     for k, n in sorted(hidden.items(), key=lambda x: (len(x[0]), x[0])): print(f"{'closed':12} {k:{W}} {n - wdn.get(k, 0)} subtask(s) approved and merged" + (f", {wdn[k]} withdrawn" if wdn.get(k) else "") + "; issue closed (--all shows them)")
@@ -3532,7 +3541,7 @@ def next_step(c, rows):
     waiting, failed, owner, queued, running = by("needs_human"), by("failed"), by("owner"), by("queued"), by("running")
     if waiting: return f"forge review --open   ({len(waiting)} waiting: {', '.join(waiting[:3])}{'…' if len(waiting) > 3 else ''}) then forge approve <id> --merge | forge reject <id> --tag …"
     if failed:
-        st0 = next(st for t, _, st in rows if t == failed[0]); why = st0.get("reason") or ""
+        st0 = next(st for t, _, st in rows if t == failed[0]); why = squeezed(st0.get("reason") or "")
         return f"{failed[0]} failed ({why[:70]}). " + failed_next(c, failed[0], st0)
     tasks = {t: (s, st) for t, s, st in rows}
     waits = {t: waiting_on(t, tasks) for t in queued}
@@ -3546,7 +3555,7 @@ def next_step(c, rows):
         return f"owner step {owner[0]}: forge owner run {owner[0]}" if sp.get("owner_run") else f"owner step {owner[0]}: no script (planned before owner run existed); do tasks/{owner[0]}/spec.json steps by hand, then forge approve {owner[0]}"
     if queued:
         ready = [t for t in queued if not waits[t]]
-        stuck = next((tasks[t][1]["fetch_error"] for t in ready if tasks[t][1].get("fetch_error")), None)
+        stuck = next((squeezed(tasks[t][1]["fetch_error"]) for t in ready if tasks[t][1].get("fetch_error")), None)
         if stuck: return f"{stuck}. The loop retries every tick; if it is not the network, fix the repo's origin."
         if held: return merge + (f"; {len(ready)} more ready to start" if ready else "")
         if ready: return f"{len(ready)} queued and ready; the loop starts them on its next tick (every {c.get('loop_every', 120)}s). Still queued after 5 minutes means forge loop is not running: start it."
@@ -3807,17 +3816,17 @@ def cmd_why(args):
     if not args: die("usage: forge why <id>")
     c = cfg(); tid = args[0]; st = load(tid, "state.json") or die(f"no task {tid}"); spec = load(tid, "spec.json")
     summary = (task_dir(tid) / "summary.md").read_text() if (task_dir(tid) / "summary.md").exists() else ""
-    print(f"{tid}: {st.get('state')} in {spec.get('repo')}; reason: {st.get('reason') or '-'}")
+    print(f"{tid}: {st.get('state')} in {spec.get('repo')}; reason: {squeezed(st.get('reason') or '-')}")
     log = (task_dir(tid) / "worker.log").read_text() if (task_dir(tid) / "worker.log").exists() else ""
     blocked = re.findall(r"BLOCKED by forge policy: ([^\n\"]{0,200})", log)
-    if blocked: print("guard blocked the worker " + str(len(blocked)) + " time(s); last: " + blocked[-1])
+    if blocked: print("guard blocked the worker " + str(len(blocked)) + " time(s); last: " + squeezed(blocked[-1]))
     if summary:
         nd = summary.split("## Not done", 1)
-        print("worker's summary (not done / assumptions):\n  " + "\n  ".join((nd[1] if len(nd) > 1 else summary).strip().splitlines()[:12]))
+        print("worker's summary (not done / assumptions):\n  " + "\n  ".join(map(squeezed, (nd[1] if len(nd) > 1 else summary).strip().splitlines()[:12])))
     if st.get("state") == "failed": print("do: " + failed_next(c, tid, st))
 
 def failed_next(c, tid, st):
-    why = st.get("reason") or ""
+    why = squeezed(st.get("reason") or "")
     if why.startswith("wrong repo"):
         rn = why.split(":", 1)[-1].strip(); cur = (load(tid, "spec.json") or {}).get("repo")
         if rn == cur: return f"the task is already in {rn}; the worker had a stale worktree. forge reject {tid} --tag env \"retry\" (forge recreates the worktree)"
