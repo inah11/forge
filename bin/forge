@@ -1311,6 +1311,29 @@ def hidden_char(ch):
 
 def reveal_chars(text): return "".join(f"<U+{ord(ch):04X}>" if hidden_char(ch) else ch for ch in text)
 
+TERMINAL_OK = "\u200c\u200d\ufe0f"   # joiners and the emoji selector that ordinary writing needs (Persian, Hindi, emoji): they cannot fake a line or run a code
+
+def terminal_safe(text):
+    """reveal_chars for the terminal: the same, except the three characters of TERMINAL_OK."""
+    return "".join(f"<U+{ord(ch):04X}>" if hidden_char(ch) and ch not in TERMINAL_OK else ch for ch in text)
+
+class TerminalFilter:
+    """A text stream that shows what a terminal would obey (escape codes, bell, backspace...) as <U+XXXX>, whichever print it comes through."""
+    def __init__(self, stream): self._stream = stream
+    def write(self, text): self._stream.write(terminal_safe(text)); return len(text)
+    def writelines(self, lines):
+        for line in lines: self.write(line)
+    def __getattr__(self, name): return getattr(self._stream, name)   # isatty, fileno, flush, encoding...
+
+def install_terminal_filter():
+    """Once, at start-up: no agent- or ticket-written text reaches the terminal as a control code. input() draws its prompt itself on a
+    terminal, not through sys.stdout, so it is wrapped too. Python 3.13+ colours tracebacks; they print as plain text, not <U+001B> noise."""
+    import builtins, traceback
+    sys.stdout, sys.stderr = TerminalFilter(sys.stdout), TerminalFilter(sys.stderr)
+    real_input = builtins.input
+    builtins.input = lambda prompt="": real_input(terminal_safe(str(prompt)))
+    sys.excepthook = lambda *e: sys.stderr.write("".join(traceback.format_exception(*e)))
+
 def reveal_md(text):
     out, last = [], 0
     for m in HIDDEN_MD.finditer(text):
@@ -3974,6 +3997,7 @@ def cmd_help(args):
 
 CMDS = {k[4:]: v for k, v in globals().items() if k.startswith("cmd_")}
 if __name__ == "__main__":
+    install_terminal_filter()
     if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help"): sys.argv[1] = "help"
     if len(sys.argv) >= 3 and sys.argv[2] in ("-h", "--help") and sys.argv[1] in HELP: print(HELP[sys.argv[1]]); sys.exit(0)
     if len(sys.argv) < 2 or sys.argv[1] not in CMDS: print(__doc__); sys.exit(1)

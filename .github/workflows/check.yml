@@ -37,3 +37,8 @@ jobs:
           done
       - name: help runs without a config
         run: ./bin/forge help | head -3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: terminal text tests on a Python that colours tracebacks
+        run: python3 -m unittest discover -s tests -p 'test_attack_terminal_text.py' -v

@@ -16,6 +16,12 @@ class CiWorkflowTest(unittest.TestCase):
             f"{WORKFLOW.name} must run `python3 -m unittest discover -s tests`",
         )
 
+    def test_check_workflow_also_runs_the_terminal_text_tests_on_a_newer_python(self):
+        """Python 3.13+ colours tracebacks, and only there can the traceback test fail."""
+        text = WORKFLOW.read_text()
+        self.assertRegex(text, r'python-version: "3\.1[3-9]"')
+        self.assertRegex(text, r"python3? -m unittest discover\b.*\s-p\s+'?test_attack_terminal_text\.py")
+
 
 if __name__ == "__main__":
     unittest.main()
