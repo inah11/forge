@@ -106,7 +106,7 @@ A worker that cannot make the change writes `NO_CHANGES: <kind>: <detail>` as th
 
 ## Terminal output
 
-Everything forge prints on stdout and stderr shows each character a terminal would obey or not display (escape codes, bell, backspace, carriage return, zero-width and bidi characters) as `<U+XXXX>`: agent-written text, tracker errors, an owner step's output, crash tracebacks. Tab, newline, accents and symbols are unchanged. A colour code from an owner step's own program shows as `<U+001B>[32m`. Files and task logs keep the original text. A program forge starts with your terminal attached, such as your editor, writes to it itself and is not filtered. `forge tui` has its own filter with the same result.
+Everything forge prints on stdout and stderr, and the questions it asks you, shows each character a terminal would obey or not display (escape codes, bell, backspace, carriage return, bidi controls, zero-width space and other invisible characters) as `<U+XXXX>`: agent-written text, tracker errors, an owner step's output, crash tracebacks. Tab, newline, accents, symbols and the three characters ordinary writing needs (U+200C and U+200D, the joiners in Persian, Hindi and emoji, and U+FE0F, the emoji selector) are unchanged. A colour code from an owner step's own program shows as `<U+001B>[32m`. Files and task logs keep the original text. A program forge starts with your terminal attached, such as your editor, writes to it itself and is not filtered. `forge tui` has its own filter and shows those three characters as codes too.
 
 ## Finance
 
