@@ -48,7 +48,7 @@ class FilterUnit(unittest.TestCase):
                 raw, out = self.wrapped()
                 out.write(f"a{evil}b")
                 self.assertEqual(raw_control(raw.getvalue()), [])
-                self.assertEqual(raw.getvalue(), "a" + "".join(f"<U+{ord(ch):04X}>" for ch in evil) + "b")
+                self.assertEqual(raw.getvalue(), "a" + "".join(f"<U+{ord(ch):04X}>" if raw_control(ch) else ch for ch in evil) + "b")
 
     def test_ordinary_text_is_unchanged(self):
         raw, out = self.wrapped()
