@@ -1,0 +1,114 @@
+"""Terminal output (issue 33). Planted attack: agent-written text carries terminal control codes (clear screen, set window title,
+cursor moves, bell) to hide or rewrite the lines you read. Every stream forge writes to must show them as <U+XXXX>.
+
+TerminalFilter is the one choke point: it wraps sys.stdout and sys.stderr once, at start-up. The end-to-end tests run the real
+entry point (a copy of bin/forge) because that is where the wrapper is installed."""
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_attack_refiner import load_forge
+
+ROOT = Path(__file__).resolve().parent.parent
+# What a terminal obeys: clear screen, window title (OSC), 8-bit CSI, bell, backspace, NUL, DEL, carriage return.
+PLANTED = ["\x1b[2J", "\x1b]0;pwned\x07", "\x9b2J", "\x07", "\x08", "\x00", "\x7f", "\r", "\x1b[8m"]
+ORDINARY = "Zürich ñ 日本語 ✓ → 😀 — e\u0301\tok\n"
+
+
+def raw_control(text):
+    """The characters in text a terminal would act on (tab and newline are ordinary)."""
+    return [ch for ch in text if ch not in "\t\n" and (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F)]
+
+
+class Stream(io.StringIO):
+    """A terminal stand-in: says it is a tty, and counts flushes."""
+    flushed = 0
+
+    def isatty(self): return True
+
+    def flush(self): self.flushed += 1; super().flush()
+
+
+class FilterUnit(unittest.TestCase):
+    def setUp(self):
+        self.forge = load_forge()
+
+    def wrapped(self):
+        raw = Stream()
+        return raw, self.forge.TerminalFilter(raw)
+
+    def test_control_characters_show_as_codes(self):
+        for evil in PLANTED:
+            with self.subTest(evil=evil):
+                raw, out = self.wrapped()
+                out.write(f"a{evil}b")
+                self.assertEqual(raw_control(raw.getvalue()), [])
+                self.assertEqual(raw.getvalue(), "a" + "".join(f"<U+{ord(ch):04X}>" for ch in evil) + "b")
+
+    def test_ordinary_text_is_unchanged(self):
+        raw, out = self.wrapped()
+        out.write(ORDINARY)
+        self.assertEqual(raw.getvalue(), ORDINARY)
+
+    def test_a_code_split_across_two_writes_is_still_shown(self):
+        raw, out = self.wrapped()
+        out.write("a\x1b"); out.write("[2Jb")
+        self.assertEqual(raw_control(raw.getvalue()), [])
+
+    def test_the_stream_still_behaves_like_the_terminal(self):
+        raw, out = self.wrapped()
+        self.assertTrue(out.isatty())
+        out.flush()
+        self.assertEqual(raw.flushed, 1)
+
+
+class EndToEnd(unittest.TestCase):
+    """bin/forge run as a program, in a copy of the repo so its folders are a temporary one."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve(); self.addCleanup(shutil.rmtree, self.tmp, True)
+        for d in ("bin", "forge"): shutil.copytree(ROOT / d, self.tmp / d, ignore=shutil.ignore_patterns("__pycache__"))
+        (self.tmp / "repo").mkdir()
+        (self.tmp / "forge.json").write_text(json.dumps({"repo": str(self.tmp / "repo"), "base_branch": "main", "tracker": {"kind": "none"}}))
+
+    def task(self, reason):
+        d = self.tmp / "tasks" / "7--a"; d.mkdir(parents=True)
+        (d / "spec.json").write_text(json.dumps({"id": "a", "ticket": "7", "jira": "7", "goal": "g", "repo": None, "depends_on": []}))
+        (d / "state.json").write_text(json.dumps({"state": "failed", "rounds": 0, "reason": reason}))
+
+    def run_forge(self, *args):
+        r = subprocess.run([sys.executable, str(self.tmp / "bin" / "forge"), *args], capture_output=True, text=True, cwd=self.tmp, timeout=60)
+        return r
+
+    def test_status_shows_a_planted_failure_reason_as_codes(self):
+        evil = "x" + "".join(PLANTED) + "y"
+        self.task(evil)
+        r = self.run_forge("status")
+        self.assertEqual(raw_control(r.stdout), [], ascii(r.stdout + r.stderr))
+        self.assertIn("<U+001B>", r.stdout)
+
+    def test_why_shows_a_planted_failure_reason_as_codes(self):
+        evil = "x" + "".join(PLANTED) + "y"
+        self.task(evil)
+        r = self.run_forge("why", "7--a")
+        self.assertEqual(raw_control(r.stdout), [], ascii(r.stdout + r.stderr))
+        self.assertIn("<U+001B>", r.stdout)
+
+    def test_error_messages_on_stderr_show_codes_too(self):
+        r = self.run_forge("help", "\x1b[31mred")
+        self.assertEqual(raw_control(r.stderr), [], ascii(r.stderr))
+        self.assertIn("<U+001B>", r.stderr)
+
+    def test_ordinary_output_is_unchanged(self):
+        r = self.run_forge("help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("forge — parallel Claude Code workers", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
