@@ -3984,6 +3984,7 @@ def cmd_help(args):
 CMDS = {k[4:]: v for k, v in globals().items() if k.startswith("cmd_")}
 if __name__ == "__main__":
     sys.stdout, sys.stderr = TerminalFilter(sys.stdout), TerminalFilter(sys.stderr)
+    import traceback; sys.excepthook = lambda *e: sys.stderr.write("".join(traceback.format_exception(*e)))   # Python 3.13+ colours tracebacks: plain text, not <U+001B> noise
     if len(sys.argv) >= 2 and sys.argv[1] in ("-h", "--help"): sys.argv[1] = "help"
     if len(sys.argv) >= 3 and sys.argv[2] in ("-h", "--help") and sys.argv[1] in HELP: print(HELP[sys.argv[1]]); sys.exit(0)
     if len(sys.argv) < 2 or sys.argv[1] not in CMDS: print(__doc__); sys.exit(1)

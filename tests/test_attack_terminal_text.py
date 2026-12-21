@@ -5,6 +5,7 @@ TerminalFilter is the one choke point: it wraps sys.stdout and sys.stderr once, 
 entry point (a copy of bin/forge) because that is where the wrapper is installed."""
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -81,8 +82,9 @@ class EndToEnd(unittest.TestCase):
         (d / "spec.json").write_text(json.dumps({"id": "a", "ticket": "7", "jira": "7", "goal": "g", "repo": None, "depends_on": []}))
         (d / "state.json").write_text(json.dumps({"state": "failed", "rounds": 0, "reason": reason}))
 
-    def run_forge(self, *args):
-        r = subprocess.run([sys.executable, str(self.tmp / "bin" / "forge"), *args], capture_output=True, text=True, cwd=self.tmp, timeout=60)
+    def run_forge(self, *args, env=None):
+        r = subprocess.run([sys.executable, str(self.tmp / "bin" / "forge"), *args], capture_output=True, text=True, cwd=self.tmp, timeout=60,
+                           env={**os.environ, **(env or {})})
         return r
 
     def test_status_shows_a_planted_failure_reason_as_codes(self):
@@ -103,6 +105,14 @@ class EndToEnd(unittest.TestCase):
         r = self.run_forge("help", "\x1b[31mred")
         self.assertEqual(raw_control(r.stderr), [], ascii(r.stderr))
         self.assertIn("<U+001B>", r.stderr)
+
+    def test_a_crash_traceback_is_plain_text(self):
+        """Python 3.13+ colours a traceback with escape codes; through the filter they would show as <U+001B>[1;31m... noise."""
+        (self.tmp / "forge.json").write_text("{")
+        r = self.run_forge("status", env={"PYTHON_COLORS": "1"})
+        self.assertIn("JSONDecodeError", r.stderr)
+        self.assertEqual(raw_control(r.stderr), [], ascii(r.stderr))
+        self.assertNotIn("<U+001B>", r.stderr, ascii(r.stderr))
 
     def test_ordinary_output_is_unchanged(self):
         r = self.run_forge("help")
