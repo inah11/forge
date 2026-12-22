@@ -47,7 +47,7 @@ class TrackerErrorLines(unittest.TestCase):
             except SystemExit: pass
         return out.getvalue() + err.getvalue()
 
-    def one_line(self, text, evil):
+    def one_line(self, text):
         lines = text.splitlines()
         self.assertEqual([l for l in lines if l.startswith(PREFIX)], [], ascii(text))
         self.assertEqual(len(lines), 1, ascii(text))
@@ -57,13 +57,13 @@ class TrackerErrorLines(unittest.TestCase):
         for evil in PLANTED:
             with self.subTest(evil=evil):
                 text = self.printed(lambda: self.forge.tracker_create(self.c, "t", "b"), lambda cmd, *a, **k: finished(cmd, 1, evil))
-                self.one_line(text, evil)
+                self.one_line(text)
 
     def test_read_failure(self):
         for evil in PLANTED:
             with self.subTest(evil=evil):
                 text = self.printed(lambda: self.forge.jira_read(self.c, "7"), lambda cmd, *a, **k: finished(cmd, 1, evil))
-                self.one_line(text, evil)
+                self.one_line(text)
 
     def test_read_failure_of_the_second_call(self):
         """On GitHub the title and body come from a second call; it can fail after the comments call worked."""
@@ -71,19 +71,19 @@ class TrackerErrorLines(unittest.TestCase):
             with self.subTest(evil=evil):
                 sh = lambda cmd, *a, **k: finished(cmd, 0, "", "x") if " --comments" in cmd else finished(cmd, 1, evil)
                 text = self.printed(lambda: self.forge.jira_read(self.c, "7"), sh)
-                self.one_line(text, evil)
+                self.one_line(text)
 
     def test_comment_failure(self):
         for evil in PLANTED:
             with self.subTest(evil=evil):
                 text = self.printed(lambda: self.forge.jira_comment(self.c, "7", "hello"), lambda cmd, *a, **k: finished(cmd, 1, evil))
-                self.one_line(text, evil)
+                self.one_line(text)
 
     def test_status_change_failure(self):
         for evil in PLANTED:
             with self.subTest(evil=evil):
                 text = self.printed(lambda: self.forge.jira_transition(self.c, "7", "in_progress"), lambda cmd, *a, **k: finished(cmd, 1, evil))
-                self.one_line(text, evil)
+                self.one_line(text)
 
 
 class CloseOutput(PublishCase):
