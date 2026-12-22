@@ -26,10 +26,12 @@ def refinement(field, text):
     elif field == "edit why": r["proposed_edits"][0]["why"] = text
     elif field == "reference": r["unresolved_references"] = [text]
     elif field == "split": r["suggested_split"] = [text]
+    elif field == "verdict": r["verdict"] = text
+    elif field == "edit what": r["proposed_edits"][0]["what"] = text
     return r
 
 
-FIELDS = ("summary", "question", "question why", "edit why", "reference", "split")
+FIELDS = ("summary", "question", "question why", "edit why", "reference", "split", "verdict", "edit what")
 
 
 class RefineSummary(TrackerPostCase):
@@ -60,7 +62,7 @@ class RefineSummary(TrackerPostCase):
                         held = [l for l in text.splitlines() if "rm -rf" in l]
                         self.assertEqual(len(held), 1, ascii(text))
                         self.assertFalse(held[0].lstrip().startswith(PREFIX), ascii(held[0]))
-                        self.assertNotIn("   ", held[0], ascii(held[0]))
+                        self.assertNotRegex(held[0], "   +" + PREFIX, ascii(held[0]))   # forge's own layout has runs of spaces: only one before the fake counts
 
     def test_refine_json_keeps_the_original_text(self):
         self.shown("question", HIDDEN)
