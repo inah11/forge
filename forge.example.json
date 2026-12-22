@@ -21,6 +21,7 @@
   "claude_home": "",
   "isolation": "sandbox",
   "agent_mcp": false,
+  "tech_lead_web": false,
   "git_hooks": false,
   "sandbox": {
     "_help": "README, Isolation. Agents and tests see no home folder and no network beyond these.",
