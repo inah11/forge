@@ -206,6 +206,11 @@ def isolation(c):
 def agent_mcp(c):
     return c.get("agent_mcp") is True   # anything else keeps MCP servers out
 
+def tech_lead_web(c):
+    """WebSearch and WebFetch for the tech lead. They are tools, not commands, so the sandbox's domain list does not limit them, and the
+    tech lead reads ticket text other people wrote: off unless forge.json says true."""
+    return c.get("tech_lead_web") is True
+
 def sandbox_config(c):
     """forge.json sandbox, checked: a missing bracket or a wrong type stops instead of opening something."""
     raw = c.get("sandbox", {})
@@ -1493,12 +1498,13 @@ def decisions_context(c, ticket_text, rpath):
 
 def techlead_answers(c, key, ticket_text, questions, rpath):
     model = model_for(c, "tech_lead")
-    allowed = ["Read", "Glob", "Grep", "LS", "WebSearch", "WebFetch"]
+    web = tech_lead_web(c)
+    allowed = ["Read", "Glob", "Grep", "LS"] + (["WebSearch", "WebFetch"] if web else [])
     xflags, xnote = cross_repo(c)
     cmd = claude_cmd(c, PROMPTS / "tech-lead.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags, cwd=rpath)
     body = (f"MODE ANSWER\n\nTICKET {key}:\n{ticket_text}\n\n{xnote}\n\nQUESTIONS:\n" + json.dumps(questions, indent=2) +
             "\n\n" + decisions_context(c, ticket_text, rpath))
-    print(f"tech lead ({model}) drafting answers to {len(questions)} question(s)…", flush=True)
+    print(f"tech lead ({model}) drafting answers to {len(questions)} question(s), {'with' if web else 'no'} web tools…", flush=True)
     r = subprocess.run(cmd, input=body, cwd=rpath, text=True, capture_output=True, env=agent_env(c))
     (LOGS / f"techlead-{key}.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
     if r.returncode != 0: die(f"tech lead failed, see logs/techlead-{key}.log")
@@ -2714,11 +2720,14 @@ def doctor_check(name):
 
 AGENT_MCP_WARNING = "agent_mcp is on: agents load the MCP servers, connectors and plugins of forge's Claude account, outside the sandbox"
 
+TECH_LEAD_WEB_WARNING = "tech_lead_web is on: the tech lead can search and fetch any web page, beyond sandbox.domains"
+
 SHARED_HOME_WARNING = "sandbox.shared_home is on: tasks share one sandbox home, so what one task leaves there can run in another"
 
 @doctor_check("sandbox")
 def _d_sandbox(c, ctx):
     mcp = [(True, f'warning: {AGENT_MCP_WARNING} (remove "agent_mcp" from forge.json to turn it off)', "")] if agent_mcp(c) else []
+    if tech_lead_web(c): mcp.append((True, f'warning: {TECH_LEAD_WEB_WARNING} (remove "tech_lead_web" from forge.json to turn it off)', ""))
     if sandbox_config(c).get("shared_home") is True:
         mcp.append((True, f'warning: {SHARED_HOME_WARNING} (remove sandbox.shared_home from forge.json to turn it off)', ""))
     if isolation(c) == "off":
@@ -3524,6 +3533,7 @@ def cmd_status(args):
     c = cfg(); rows = all_tasks(); counts = {}
     if isolation(c) == "off": print('WARNING: isolation is off: agents and tests run with your file and network access (forge.json "isolation")')
     if agent_mcp(c): print(f"WARNING: {AGENT_MCP_WARNING} (forge.json)")
+    if tech_lead_web(c): print(f"WARNING: {TECH_LEAD_WEB_WARNING} (forge.json)")
     if sandbox_config(c).get("shared_home") is True: print(f"WARNING: {SHARED_HOME_WARNING} (forge.json)")
     order = plan_order(c)
     def key(row):
