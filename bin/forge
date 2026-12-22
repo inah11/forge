@@ -1367,7 +1367,7 @@ def ticket_field(c, key, what):
     the one tracker with an edit command."""
     t = tracker(c)
     r = sh(gh_prefix(c) + f"gh issue view {shlex.quote(key)} --json title,body -R {shlex.quote(t['repo'])}", check=False)
-    if r.returncode != 0: return None, (r.stderr.strip().splitlines() or ["gh failed"])[-1][:200]
+    if r.returncode != 0: return None, tracker_said((r.stderr.strip().splitlines() or ["gh failed"])[-1])
     try: v = json.loads(r.stdout).get(EDIT_FIELDS[what])
     except Exception: return None, "gh output was not the expected JSON"
     return (v.replace("\r\n", "\n"), None) if isinstance(v, str) else (None, f"no {what} in gh output")

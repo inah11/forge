@@ -121,6 +121,24 @@ class EditFailure(TrackerPostCase):
                 only_the_error_line(self, out)
 
 
+class ReadBeforeEditFailure(TrackerPostCase):
+    """`forge refine post` reads the ticket's current text to diff against; when that read fails it says why, inside a sentence."""
+
+    def fake_sh(self, cmd, cwd=None, check=True, capture=True, env=None):
+        if "--json" in cmd:
+            self.calls.append(cmd)
+            return finished(cmd, 1, self.evil)
+        return super().fake_sh(cmd, cwd=cwd, check=check, capture=capture, env=env)
+
+    def test_a_failed_read_cannot_fake_a_line(self):
+        for evil in PLANTED:
+            with self.subTest(evil=evil):
+                self.evil = evil
+                out = self.post("New body")
+                self.assertIn("could not read the current description", out)
+                only_the_error_line(self, out)
+
+
 class EndToEnd(unittest.TestCase):
     """bin/forge as a program, in a copy of the repo: a tracker error with an escape code in it shows as <U+001B>."""
 
