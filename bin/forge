@@ -1030,6 +1030,11 @@ def jira_cmd(c, name, **kw):
         if t.get("gh_user"): cmd = f"gh auth switch --user {shlex.quote(t['gh_user'])} >/dev/null 2>&1; " + cmd
     return cmd
 
+def tracker_said(text, limit=200):
+    """What a tracker CLI printed, to show in one of forge's messages: cut, hidden characters made visible, on one line. Its error can echo
+    ticket text other people wrote, so a line break or a long run of spaces in it must not fake a line of its own."""
+    return squeezed(reveal(str(text).strip()[:limit]))
+
 def gh_prefix(c):
     t = tracker(c)
     return f"gh auth switch --user {shlex.quote(t['gh_user'])} >/dev/null 2>&1; " if t.get("gh_user") else ""
@@ -1046,7 +1051,7 @@ def tracker_create(c, title, body):
     cmd = jira_cmd(c, "create", title=title, text=body)
     if not cmd: return None
     r = sh(cmd, check=False)
-    if r.returncode != 0: print(f"tracker create failed: {r.stderr.strip()[:200]}"); return None
+    if r.returncode != 0: print(f"tracker create failed: {tracker_said(r.stderr)}"); return None
     m = re.search(r"/issues/(\d+)", r.stdout) or re.search(tracker(c)["key_pattern"], r.stdout)
     return m.group(1) if m and m.groups() else (m.group(0) if m else None)
 
@@ -1063,12 +1068,12 @@ def jira_read(c, key):
     cmd = jira_cmd(c, "view", key=key)
     if not cmd: die(f"no ticket file tickets/{key}.md and tracker.kind is '{tracker(c).get('kind','none')}' with no view command")
     r = sh(cmd, check=False)
-    if r.returncode != 0: die(f"tracker read failed: {r.stderr.strip()[:300]}")
+    if r.returncode != 0: die(f"tracker read failed: {tracker_said(r.stderr, 300)}")
     out = r.stdout
     if tracker(c).get("kind") == "github" and " --comments" in cmd:
         # non-TTY `gh issue view --comments` prints only the comments; the title and body come from a second call
         r2 = sh(cmd.replace(" --comments", ""), check=False)
-        if r2.returncode != 0: die(f"tracker read failed: {r2.stderr.strip()[:300]}")
+        if r2.returncode != 0: die(f"tracker read failed: {tracker_said(r2.stderr, 300)}")
         out = r2.stdout.rstrip() + "\n\n## Comments\n" + out
     return out
 
@@ -1077,7 +1082,7 @@ def jira_comment(c, key, text):
     cmd = jira_cmd(c, "comment", key=key, text=text)
     if not cmd: return None
     r = sh(cmd, check=False)
-    print(f"tracker: comment on {key}" + ("" if r.returncode == 0 else f" FAILED: {reveal(r.stderr.strip()[:200])}"))
+    print(f"tracker: comment on {key}" + ("" if r.returncode == 0 else f" FAILED: {tracker_said(r.stderr)}"))
     return r.returncode == 0
 
 def jira_transition(c, key, state_name):
@@ -1085,7 +1090,7 @@ def jira_transition(c, key, state_name):
     cmd = jira_cmd(c, "transition", key=key, state=state) if state else None
     if not cmd: return
     r = sh(cmd, check=False)
-    print(f"tracker: {key} -> {state}" + ("" if r.returncode == 0 else f" FAILED: {r.stderr.strip()[:200]}"))
+    print(f"tracker: {key} -> {state}" + ("" if r.returncode == 0 else f" FAILED: {tracker_said(r.stderr)}"))
 
 def tickets_dir():
     """tickets/, made as needed: a fresh clone has none, and it must exist before anything is changed on the tracker."""
@@ -1188,7 +1193,7 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
         on_yes()
     if tracker(c).get("kind") == "github":
         r = sh(gh_prefix(c) + f"gh issue close {shlex.quote(key)} -R {shlex.quote(tracker(c)['repo'])} --comment {shlex.quote(redact(c, body))}", check=False)
-        print((r.stdout or r.stderr).strip())
+        print(tracker_said(r.stdout or r.stderr, None))
     else:
         jira_comment(c, key, body); jira_transition(c, key, "done") if tracker(c).get("states", {}).get("done") else None
     (tickets_dir() / f"{key}.closed").write_text(now()); print(f"closed {key}")
@@ -1394,7 +1399,7 @@ def post_edits(c, key, r):
         if input(f"apply edit {n}? [y/N] ").strip().lower() != "y": print("not applied"); continue
         res = sh(jira_cmd(c, "edit", key=key, field=EDIT_FIELDS[what], text=new), check=False)
         if res.returncode == 0: e["_applied"] = now(); print(f"applied edit {n}")
-        else: print(f"edit {n} FAILED: {reveal(res.stderr.strip()[:200])}")
+        else: print(f"edit {n} FAILED: {tracker_said(res.stderr)}")
     save_refine(c, key, r)
 
 def cmd_refine(args):
