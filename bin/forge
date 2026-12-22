@@ -1217,15 +1217,18 @@ def cmd_ticket(args):
 def refine_path(c, key, name): return plans_dir(c) / key / name
 
 def render_refine_md(key, r):
-    L = [f"# {key} — refinement", "", f"verdict: {r['verdict']}   accepted: {r.get('_accepted', False)}", "", r.get("summary", ""), ""]
+    """The refinement as Markdown, for `refine show`, the end of `forge refine` and refine.md. The refiner's words are written from ticket
+    text other people wrote, so each field is shown as `post` shows it (hidden content marked) and on one line: nothing can fake a line."""
+    shown = lambda v: squeezed(reveal(str(v)))
+    L = [f"# {key} — refinement", "", f"verdict: {shown(r['verdict'])}   accepted: {r.get('_accepted', False)}", "", shown(r.get("summary", "")), ""]
     if ignored_note(key, r): L += [ignored_note(key, r), ""]
     if r.get("questions"):
-        L += ["## Questions"] + [f"{q['n']}. [{q['to']}] {q['question']}  — _{q.get('why','')}_" for q in r["questions"]] + [""]
+        L += ["## Questions"] + [f"{shown(q['n'])}. [{shown(q['to'])}] {shown(q['question'])}  — _{shown(q.get('why',''))}_" for q in r["questions"]] + [""]
     if proposed_edits(r):
         L += ["## Proposed ticket edits (forge refine post applies each only after you press y)"]
-        L += [f"{e.get('n')}. {e.get('what')}{' (applied ' + e['_applied'] + ')' if e.get('_applied') else ''}: {e.get('why', '')}" for e in proposed_edits(r)] + [""]
-    if r.get("unresolved_references"): L += ["## References that do not resolve"] + [f"- {x}" for x in r["unresolved_references"]] + [""]
-    if r.get("suggested_split"): L += ["## Suggested split"] + [f"- {x}" for x in r["suggested_split"]] + [""]
+        L += [f"{shown(e.get('n'))}. {shown(e.get('what'))}{' (applied ' + e['_applied'] + ')' if e.get('_applied') else ''}: {shown(e.get('why', ''))}" for e in proposed_edits(r)] + [""]
+    if r.get("unresolved_references"): L += ["## References that do not resolve"] + [f"- {shown(x)}" for x in r["unresolved_references"]] + [""]
+    if r.get("suggested_split"): L += ["## Suggested split"] + [f"- {shown(x)}" for x in r["suggested_split"]] + [""]
     return "\n".join(L)
 
 ADDRESSEES = ("reporter", "tech-lead", "platform")   # later checks compare with these exact strings
