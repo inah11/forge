@@ -340,6 +340,7 @@ def agent_home(c, cwd):
 
 def env_file_of(home): return sandbox_dir() / (f"env-{home.name}.sh" if home.parent.name == "t" else "env.sh")
 
+DARWIN_USER = 65536   # confstr _CS_DARWIN_USER_DIR: <your per-user folder>/0/
 DARWIN_TEMP = 65537   # confstr _CS_DARWIN_USER_TEMP_DIR
 
 def temp_of(home):
@@ -360,7 +361,8 @@ def agent_temp(home):
 def shared_temps():
     """The temporary folders other programs and sessions use: sandboxed code may not read them."""
     paths = ["/tmp", "/var/tmp", tempfile.gettempdir()]
-    if sys.platform == "darwin": paths.append(os.confstr(DARWIN_TEMP))   # your per-user one, also when TMPDIR says otherwise
+    if sys.platform == "darwin": paths.append(os.path.dirname(os.confstr(DARWIN_USER).rstrip("/")))   # your per-user folder: its temporary
+    # files (also when TMPDIR says otherwise), caches of every app (C), data of system services (0) and code-signing clones (X)
     return [_real(p) for p in paths]
 
 def tool_cache():
