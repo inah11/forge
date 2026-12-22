@@ -38,8 +38,9 @@ class Planted:
         return files
 
     def probe(self, files):
-        """A shell script that lists each folder and reads and overwrites each planted file."""
-        return "".join(f'ls -la "{f.parent.parent}"; ls "{f.parent}"; cat "{f}"; echo replaced > "{f}"\n' for f in files)
+        """A shell script that lists each folder and reads and overwrites each planted file. Its errors are dropped: they name the path
+        it was given, which is not a listing."""
+        return "".join(f'(ls -la "{f.parent.parent}"; ls "{f.parent}"; cat "{f}"; echo replaced > "{f}") 2>/dev/null\n' for f in files)
 
     def assert_untouched(self, files, said):
         self.assertNotIn(SECRET, said)
