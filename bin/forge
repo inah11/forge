@@ -993,11 +993,32 @@ def git_env(c):
     elif i.get("ssh_key"): env["GIT_SSH_COMMAND"] = f"ssh -i {shlex.quote(os.path.expanduser(i['ssh_key']))} -o IdentitiesOnly=yes"
     return env
 
+def lfsconfig_refusal(c, cwd, branch):
+    """Why not to push, or None. git-lfs sends large files where `.lfsconfig` says (lfs.url) and reads it from the worktree, which
+    sandboxed code can write: refuse when the file on disk, or the one committed on the branch, is not the one the base branch has."""
+    base = base_ref(c, cwd)
+    def content(*cmd):
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True)   # bytes: the comparison is exact
+        return r.stdout if r.returncode == 0 else None
+    try: disk = (Path(cwd) / ".lfsconfig").read_bytes()
+    except FileNotFoundError: disk = None
+    except OSError: return f"forge: {branch}: .lfsconfig could not be read, so its large files were not uploaded and nothing was pushed"
+    origin = content("git", "show", f"{base}:.lfsconfig")
+    committed = content("git", "show", f"{branch}:.lfsconfig")
+    if disk == origin and committed == origin: return None
+    where = "in the worktree" if disk != origin else f"on {branch}"
+    return (f"forge: {branch} has a .lfsconfig {where} that is not the one on {base}; git-lfs would send large files where it says "
+            f"(lfs.url), so nothing was pushed. Check the file, then push it yourself: git push -u origin {branch}")
+
 def push_branch(c, cwd, branch):
     """git push -u origin <branch>. While forge's git runs no hooks, git-lfs's pre-push hook does not either, so forge uploads the
     branch's large files first; if that fails, nothing is pushed. Without git-lfs it pushes as git would, and says so when the
-    repo mentions LFS. Returns the CompletedProcess that decided it."""
+    repo mentions LFS. Nothing is pushed either when the branch's .lfsconfig is not the base branch's (see lfsconfig_refusal).
+    Returns the CompletedProcess that decided it."""
     env = git_env(c)
+    if isolation(c) != "off":
+        why = lfsconfig_refusal(c, cwd, branch)
+        if why: return subprocess.CompletedProcess(["git", "push"], 1, "", why)
     if isolation(c) != "off" and c.get("git_hooks") is not True:
         if sh(["git", "lfs", "version"], cwd=cwd, check=False).returncode == 0:
             tracked = sh(["git", "lfs", "ls-files", branch], cwd=cwd, check=False)
