@@ -26,7 +26,7 @@
   forge loop [--every 120]        run ticks forever (foreground)
   forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row; closed tickets collapsed unless --all
   forge tui                       full-screen dashboard of the tasks, what they wait for and what to do next; read-only, ? lists the keys
-  forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the worktree in your editor
+  forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the diff, summary and review in your editor
   forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself)
   forge reject <id> "<reason>"    send back to the worker for rework
   forge clean <id>|--done         remove worktrees (and branches if not approved)
@@ -4002,7 +4002,7 @@ Shows the next task waiting for you (or the one named): tech-lead verdict, risk,
   r  reject: asks for the tag and the reason      d  print the diff here
   n  move to the next task waiting               q  leave (nothing happens)
 --refresh takes the diff again from the worktree as it is now (after your own edit, say) and shows it, so approve can commit it; the reviewer does not run again, and --refresh waits until it has finished.
-After m/p/c it offers the next waiting task. --open also opens the worktree, summary and review in your editor. --no-prompt prints the commands and exits (for scripts).""",
+After m/p/c it offers the next waiting task. --open also opens the diff, summary and review in your editor, not the worktree folder (an editor may run tasks that sandboxed code wrote there); forge.json "review_open_folder": true opens it too. --no-prompt prints the commands and exits (for scripts).""",
   "approve": """forge approve <id> [-m msg] [--pr | --merge]
 Commits the worktree as you (identity from forge.json), only if it still holds what the saved diff showed (else: forge review <id> --refresh), with the ticket key in the subject. --pr pushes and opens a PR; --merge also squash-merges, deletes the branch and pulls main. For an owner step it just records done.
 Forced-high risk (opus worker reviewed by sonnet) means read the diff yourself first.
