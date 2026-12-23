@@ -125,5 +125,24 @@ class LfsConfigTest(SandboxCase):
         self.assertTrue(self.pushed())
 
 
+class LfsConfigNotAFileTest(SandboxCase):
+    """A `.lfsconfig` that is not a regular file: reading a named pipe waits for a writer that never comes, so forge's approve or
+    ticket close would hang at the push without a word. It is refused instead. No git-lfs needed: forge checks before it runs it."""
+
+    def test_a_named_pipe_is_refused_without_waiting(self):
+        fifo = self.worktree / ".lfsconfig"; os.mkfifo(fifo)
+        def free_a_blocked_reader():
+            with contextlib.suppress(OSError): os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))   # ENXIO: nobody is reading
+        self.addCleanup(free_a_blocked_reader)
+        done = {}
+        def push():
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                done["r"] = self.forge.push_branch(self.c, str(self.worktree), "feat/7")
+        t = threading.Thread(target=push, daemon=True); t.start(); t.join(10)
+        self.assertFalse(t.is_alive(), "the push is still waiting on the named pipe")
+        self.assertNotEqual(done["r"].returncode, 0)
+        self.assertIn(".lfsconfig", done["r"].stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

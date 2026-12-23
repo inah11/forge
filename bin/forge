@@ -1005,7 +1005,10 @@ def lfsconfig_refusal(c, cwd, branch):
     def content(*cmd):
         r = subprocess.run(cmd, cwd=cwd, capture_output=True)   # bytes: the comparison is exact
         return r.stdout if r.returncode == 0 else None
-    try: disk = (Path(cwd) / ".lfsconfig").read_bytes()
+    p = Path(cwd) / ".lfsconfig"
+    if p.exists() and not p.is_file():   # a named pipe would block the read with no writer; is_file follows a link to one too
+        return f"forge: {branch}: .lfsconfig in the worktree is not a regular file, so nothing was pushed. Check it, then push it yourself: git push -u origin {branch}"
+    try: disk = p.read_bytes()
     except FileNotFoundError: disk = None
     except OSError: return f"forge: {branch}: .lfsconfig could not be read, so its large files were not uploaded and nothing was pushed"
     origin = content("git", "show", f"{base}:.lfsconfig")
