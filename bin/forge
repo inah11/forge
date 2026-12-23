@@ -211,6 +211,11 @@ def tech_lead_web(c):
     tech lead reads ticket text other people wrote: off unless forge.json says true."""
     return c.get("tech_lead_web") is True
 
+def review_open_folder(c):
+    """`forge review --open` opens the worktree as a folder only when forge.json says true: sandboxed code writes the worktree, and an
+    editor that opens a folder may run what its files configure (VS Code ran a `.vscode/tasks.json` task at folder open)."""
+    return c.get("review_open_folder") is True
+
 def sandbox_config(c):
     """forge.json sandbox, checked: a missing bracket or a wrong type stops instead of opening something."""
     raw = c.get("sandbox", {})
@@ -2745,12 +2750,15 @@ AGENT_MCP_WARNING = "agent_mcp is on: agents load the MCP servers, connectors an
 
 TECH_LEAD_WEB_WARNING = "tech_lead_web is on: the tech lead can search and fetch any web page, beyond sandbox.domains"
 
+REVIEW_FOLDER_WARNING = "review_open_folder is on: forge review --open opens the worktree as a folder, so your editor may run tasks and settings that sandboxed code wrote there"
+
 SHARED_HOME_WARNING = "sandbox.shared_home is on: tasks share one sandbox home, so what one task leaves there can run in another"
 
 @doctor_check("sandbox")
 def _d_sandbox(c, ctx):
     mcp = [(True, f'warning: {AGENT_MCP_WARNING} (remove "agent_mcp" from forge.json to turn it off)', "")] if agent_mcp(c) else []
     if tech_lead_web(c): mcp.append((True, f'warning: {TECH_LEAD_WEB_WARNING} (remove "tech_lead_web" from forge.json to turn it off)', ""))
+    if review_open_folder(c): mcp.append((True, f'warning: {REVIEW_FOLDER_WARNING} (remove "review_open_folder" from forge.json to turn it off)', ""))
     if sandbox_config(c).get("shared_home") is True:
         mcp.append((True, f'warning: {SHARED_HOME_WARNING} (remove sandbox.shared_home from forge.json to turn it off)', ""))
     if isolation(c) == "off":
@@ -3557,6 +3565,7 @@ def cmd_status(args):
     if isolation(c) == "off": print('WARNING: isolation is off: agents and tests run with your file and network access (forge.json "isolation")')
     if agent_mcp(c): print(f"WARNING: {AGENT_MCP_WARNING} (forge.json)")
     if tech_lead_web(c): print(f"WARNING: {TECH_LEAD_WEB_WARNING} (forge.json)")
+    if review_open_folder(c): print(f"WARNING: {REVIEW_FOLDER_WARNING} (forge.json)")
     if sandbox_config(c).get("shared_home") is True: print(f"WARNING: {SHARED_HOME_WARNING} (forge.json)")
     order = plan_order(c)
     def key(row):
@@ -3717,10 +3726,13 @@ def cmd_review(args):
     if "--open" in args or "-o" in args:
         ed = cfg().get("editor", "code")
         if shutil.which(ed.split()[0]):
-            # worktree has uncommitted changes only, so the editor's Source Control view IS the review diff
-            subprocess.Popen(shlex.split(ed) + ["-n", st["worktree"], str(task_dir(tid) / "summary.md"), str(task_dir(tid) / "review.json")],
+            # files only: an editor that opens the worktree as a folder may run what the folder's files configure (VS Code tasks)
+            folder = review_open_folder(cfg())
+            subprocess.Popen(shlex.split(ed) + ["-n"] + ([st["worktree"]] if folder else []) +
+                             [str(task_dir(tid) / "patch.diff"), str(task_dir(tid) / "summary.md"), str(task_dir(tid) / "review.json")],
                              env=without_git_hardening(dict(os.environ)))   # your editor: your git, hooks and all
-            print(f"opened in {ed}: worktree (see Source Control for the diff), summary, review")
+            print(f"opened in {ed}: diff, summary, review" + (" and the worktree (Source Control shows the diff)" if folder else
+                  '; not the worktree folder, which sandboxed code can write (forge.json "review_open_folder": true opens it too)'))
         else: print(f"editor '{ed}' not on PATH; set \"editor\" in forge.json")
     if "--no-prompt" in args or not sys.stdin.isatty():
         print(f"\n→ forge approve {tid} [-m \"msg\"] [--pr|--merge]    |    forge reject {tid} --tag defect|spec|style|env \"reason\""); return
