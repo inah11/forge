@@ -44,6 +44,7 @@ class SandboxCase(unittest.TestCase):
         git("init", "-q", "-b", "main"); (self.repo / "README.md").write_text("app\n"); git("add", "."); git("commit", "-q", "-m", "start")
         git("worktree", "add", "-q", "-b", "feat/7", str(self.worktree))
         f.ROOT = self.root
+        self.real_warm_tool_cache = f.real_warm_tool_cache
         self.c = {"repo": str(self.repo), "base_branch": "main", "test_cmd": "true", "claude_home": str(self.root / "account")}
         p = mock.patch.object(f, "cfg", lambda: self.c)
         p.start(); self.addCleanup(p.stop)

@@ -34,6 +34,7 @@ def load_forge():
     def made(home, real=mod.agent_temp):   # the agents' temporary folders are made in the real /tmp: remove them afterwards
         p = real(home); atexit.register(shutil.rmtree, p, ignore_errors=True); return p
     mod.agent_temp = made
+    mod.real_warm_tool_cache, mod.warm_tool_cache = mod.warm_tool_cache, lambda: None   # forge fills Apple's tool cache (issue 87): the real xcrun runs only in the tests about it
     return mod
 
 

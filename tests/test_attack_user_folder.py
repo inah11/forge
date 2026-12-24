@@ -73,6 +73,7 @@ class GateUserFolderTest(Planted, extras.LockdownCase):
         self.assert_untouched(files, out)
 
     def test_apples_command_line_tools_still_run_without_errors(self):
+        self.forge.warm_tool_cache = self.real_warm_tool_cache   # the real thing: forge fills the cache, then the sandbox only reads it
         (self.worktree / "hello.c").write_text("int main(void) { return 0; }\n")
         steps = ("/usr/bin/git --version", "/usr/bin/python3 -c 'print(1)'", "xcrun --find clang",
                  'clang -o "$TMPDIR/hello" hello.c && "$TMPDIR/hello"')

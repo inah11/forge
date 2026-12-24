@@ -25,7 +25,8 @@ TOOLCHAIN = "Toolchains/XcodeDefault.xctoolchain/usr/bin"
 class WarmTest(SandboxCase):
     def setUp(self):
         super().setUp()
-        self.forge = load_forge()   # a fresh copy: it has not filled the cache yet, and nothing else has replaced the function
+        self.forge = load_forge()   # a fresh copy: it has not filled the cache yet
+        self.forge.warm_tool_cache = self.forge.real_warm_tool_cache   # load_forge swaps it for nothing; these tests are about the real one
         self.log, self.dev = self.tmp / "calls", self.tmp / "developer"
         for rel in ("usr/bin", TOOLCHAIN): (self.dev / rel).mkdir(parents=True)
         self.tool("usr/bin/make"); self.tool(f"{TOOLCHAIN}/clang"); self.tool("usr/bin/-k"); self.tool("usr/bin/data", 0o644)
