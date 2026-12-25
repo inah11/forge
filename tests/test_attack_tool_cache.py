@@ -33,8 +33,9 @@ class WarmTest(SandboxCase):
         (self.dev / "usr/bin/folder").mkdir()
         self.xcrun = self.script("xcrun", f'echo "$@" >> {self.log}')
         self.select = self.script("xcode-select", f'echo {self.dev}')
-        for name, path in (("XCRUN", self.xcrun), ("XCODE_SELECT", self.select)):
-            p = mock.patch.object(self.forge, name, str(path), create=True); p.start(); self.addCleanup(p.stop)
+        self.db = self.tmp / "xcrun_db"   # stands in for the cache file: forge asks again when it changes
+        for name, value in (("XCRUN", str(self.xcrun)), ("XCODE_SELECT", str(self.select)), ("cache_file", lambda: str(self.db))):
+            p = mock.patch.object(self.forge, name, value, create=True); p.start(); self.addCleanup(p.stop)
 
     def tool(self, rel, mode=0o755):
         (self.dev / rel).write_text("#!/bin/sh\n"); (self.dev / rel).chmod(mode)
@@ -54,9 +55,21 @@ class WarmTest(SandboxCase):
         self.warm()
         self.assertEqual(self.asked(), ["--find clang", "--find make"])   # not a folder, not a file that cannot run, not a name xcrun would read as an option
 
-    def test_it_asks_once_per_run_of_forge(self):
-        self.warm(); self.warm()
+    def test_it_asks_only_once_while_the_cache_file_stays_as_it_is(self):
+        self.db.write_text("cache")
+        self.warm(); self.warm(); self.warm()
         self.assertEqual(len(self.asked()), 2)
+
+    def test_it_asks_again_when_the_cache_file_was_reset(self):
+        # forge loop runs for days in one process, and the file was reset twice in two days: filling it once per process is not enough
+        self.db.write_text("cache of 22 December")
+        self.warm()
+        self.db.write_text("reset")   # another size
+        self.warm()
+        self.assertEqual(len(self.asked()), 4)
+        self.db.unlink()   # gone
+        self.warm()
+        self.assertEqual(len(self.asked()), 6)
 
     def test_it_does_nothing_off_macos(self):
         self.warm("linux")
@@ -67,13 +80,14 @@ class WarmTest(SandboxCase):
         said = self.warm()
         self.assertEqual(self.asked(), [])
         self.assertIn("cache", said)
+        self.assertEqual(self.warm(), "")   # not said again, run after run, while nothing changes
 
     def test_a_developer_folder_that_is_not_to_be_trusted_is_not_read(self):
         # a relative path would be read from forge's own folder, which may be a checkout; a failed xcode-select says nothing reliable
         cwd = os.getcwd(); os.chdir(self.dev); self.addCleanup(os.chdir, cwd)
         for body in ("echo .", f"echo {self.dev}; exit 1"):
             with self.subTest(xcode_select=body):
-                self.forge._warmed = False; self.forge.XCODE_SELECT = str(self.script("select2", body))
+                self.forge._warmed = None; self.forge.XCODE_SELECT = str(self.script("select2", body))
                 self.assertIn("cache", self.warm())
                 self.assertEqual(self.asked(), [])
 
