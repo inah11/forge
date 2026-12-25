@@ -496,10 +496,16 @@ class CloseTestsEveryRepoTest(DependencyCase):
         self.assertFalse(refused, out)
         self.assertEqual(self.gates, ["app", "web"]); self.assertEqual(audited, [str(self.repo)])
 
+    def test_a_subtask_whose_repo_is_no_longer_mapped_refuses_the_close(self):
+        del self.c["repos"]["web"]   # renamed or removed in forge.json after the work was done
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("7--ui lives in repo 'web', which forge.json no longer maps", out)
+        self.assertEqual(self.gates, []); self.assertEqual(self.closed, [])   # not tested in app instead, not closed
+
     def test_a_failed_fetch_in_the_second_repo_refuses_the_close(self):
         self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"), cwd=self.web)
         out, refused = self.close()
-        self.assertTrue(refused, out); self.assertIn("failed", out)
+        self.assertTrue(refused, out); self.assertIn(f"git fetch origin main failed in {self.web}", out)
         self.assertEqual(self.closed, [])
 
     def test_commits_not_on_origin_in_the_second_repo_refuse_the_close(self):
