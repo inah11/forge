@@ -4082,7 +4082,7 @@ answer KEY     tech lead drafts answers to the planner's questions, you confirm,
 answer KEY N "text"   answer planner question N yourself (no agents); then plan revise KEY
 revise KEY     re-plan with your feedback in prose
 extend KEY     after a merge turned out defective: planner adds NEW subtasks only; --defect-in records which subtasks produced it (false-accept count)
-approve KEY    turns subtasks into tasks; owner subtasks get state owner; the loop may now start workers. CHECK THE REPO COLUMN in forge status first.
+approve KEY    stops while the planner's questions were ignored as malformed (revise the plan, or --force); turns subtasks into tasks; owner subtasks get state owner; the loop may now start workers. CHECK THE REPO COLUMN in forge status first.
 withdraw KEY   undo approve: stops any running worker, removes worktrees and the tasks; plan is a draft again
 Nothing runs until approve.""",
   "refine": """forge refine KEY | show | post | accept | answer KEY [--auto]
