@@ -468,6 +468,40 @@ class CloseTestsEveryRepoTest(DependencyCase):
         self.assertEqual(self.gates, ["app"])
         self.assertIn("2 subtask(s) merged; pytest -q green on main.", out)
 
+    def test_every_repo_is_checked_before_any_tests_run(self):
+        self.git("checkout", "-q", "-b", "feature", cwd=self.web)
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("not main; switch first", out)
+        self.assertEqual(self.gates, [])   # app is fine, but web's refusal comes before app's tests start
+
+    def test_an_owner_step_without_a_pr_adds_no_repo(self):
+        self.forge.save("7--ui", "spec.json", {**self.forge.load("7--ui", "spec.json"), "owner": True})
+        out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["app"])
+        self.assertIn("pytest -q green on main.", out)
+
+    def test_the_audit_goes_into_the_first_repo_that_was_tested(self):
+        self.c["audit"] = True; audited = []
+        self.forge.save("7--api", "spec.json", {**self.forge.load("7--api", "spec.json"), "owner": True})   # no code: app is not tested
+        with mock.patch.object(self.forge, "write_audit", lambda c, key, rpath, **k: audited.append(rpath)):
+            out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["web"]); self.assertEqual(audited, [str(self.web)])
+
+    def test_a_failed_fetch_in_the_second_repo_refuses_the_close(self):
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"), cwd=self.web)
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("failed", out)
+        self.assertEqual(self.closed, [])
+
+    def test_commits_not_on_origin_in_the_second_repo_refuse_the_close(self):
+        (self.web / "w.txt").write_text("local only\n")
+        self.git("commit", "-q", "-am", "local", cwd=self.web)
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("not on origin", out)
+        self.assertEqual(self.closed, [])
+
 
 if __name__ == "__main__":
     unittest.main()
