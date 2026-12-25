@@ -68,6 +68,15 @@ class WarmTest(SandboxCase):
         self.assertEqual(self.asked(), [])
         self.assertIn("cache", said)
 
+    def test_a_developer_folder_that_is_not_to_be_trusted_is_not_read(self):
+        # a relative path would be read from forge's own folder, which may be a checkout; a failed xcode-select says nothing reliable
+        cwd = os.getcwd(); os.chdir(self.dev); self.addCleanup(os.chdir, cwd)
+        for body in ("echo .", f"echo {self.dev}; exit 1"):
+            with self.subTest(xcode_select=body):
+                self.forge._warmed = False; self.forge.XCODE_SELECT = str(self.script("select2", body))
+                self.assertIn("cache", self.warm())
+                self.assertEqual(self.asked(), [])
+
     def test_a_slow_xcrun_is_given_up_on(self):
         self.forge.XCRUN = str(self.script("slow", "sleep 30"))
         with mock.patch.object(self.forge, "WARM_TIMEOUT", 0.3, create=True):
