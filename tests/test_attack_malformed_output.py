@@ -113,6 +113,12 @@ class PlannerQuestionsTest(MalformedOutputCase):
         self.assertTrue(all(isinstance(q["n"], int) for q in qs))
         self.assertEqual(next(q for q in qs if q["question"] == "Second, as an object")["n"], 1)   # a good number is kept
 
+    def test_a_repeated_number_is_renumbered_not_dropped(self):
+        self.store([{"n": 1, "to": "tech-lead", "question": "A"}, {"n": 1, "to": "tech-lead", "question": "B"}, {"n": "1", "to": "tech-lead", "question": "C"}])
+        qs = self.questions()
+        self.assertEqual([q["question"] for q in qs], ["A", "B", "C"])
+        self.assertEqual([q["n"] for q in qs], [1, 2, 3])   # the first keeps its number
+
     def test_questions_that_are_not_a_list_are_ignored_as_a_whole(self):
         for name, value in {"a string": "Which database?", "an object": {"n": 1, "question": "Which database?"}}.items():
             with self.subTest(name):
