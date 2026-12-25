@@ -143,7 +143,7 @@ class PlannerQuestionsTest(MalformedOutputCase):
         self.store("Which database?", [sub])
         out, stopped = self.run_cmd(self.forge.cmd_plan, ["approve", "7"])
         self.assertIsNotNone(stopped, out)
-        self.assertIn("forge plan revise 7", stopped); self.assertIn("--force", stopped)
+        self.assertIn("forge plan revise 7", out); self.assertIn("--force", out)
         self.assertNotEqual(self.forge.read_plan(self.c, "7").get("_status"), "approved")
         out, stopped = self.run_cmd(self.forge.cmd_plan, ["approve", "7", "--force"])
         self.assertIsNone(stopped, out)
@@ -153,8 +153,8 @@ class PlannerQuestionsTest(MalformedOutputCase):
         with self.model_says("sorry, I cannot do that"), mock.patch.object(self.forge, "ledger_record", mock.Mock()):
             out, stopped = self.run_cmd(self.forge.run_planner, self.c, "a ticket")
         self.assertIsNotNone(stopped, out)
-        self.assertIn("planner's reply holds no JSON object", stopped)
-        self.assertIn("logs/plan-", stopped)
+        self.assertIn("planner's reply holds no JSON object", out)
+        self.assertIn("logs/plan-", out)
 
 
 class TechLeadProposalsTest(MalformedOutputCase):
@@ -199,8 +199,8 @@ class TechLeadProposalsTest(MalformedOutputCase):
     def test_a_reply_without_json_stops_with_a_message(self):
         proposals, out, stopped = self.ask("sorry, I cannot do that")
         self.assertIsNotNone(stopped, out)
-        self.assertIn("tech lead's reply holds no JSON object", stopped)
-        self.assertIn("logs/techlead-7.log", stopped)
+        self.assertIn("tech lead's reply holds no JSON object", out)
+        self.assertIn("logs/techlead-7.log", out)
 
 
 if __name__ == "__main__":
