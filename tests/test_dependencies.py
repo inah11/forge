@@ -383,5 +383,138 @@ class FailedFetchTest(DependencyCase):
         self.assertFalse(any(st.get("fetch_error") for st in state()))
 
 
+class CloseTestsEveryRepoTest(DependencyCase):
+    """forge ticket close runs the branch check, the pull and the test gate in every repo the ticket's subtasks live in (issue 59)."""
+
+    def setUp(self):
+        super().setUp()
+        f = self.forge; self.c["audit"] = False; self.closed = []; self.gates = []
+        inner = f.sh
+
+        def fake_sh(cmd, *a, **k):
+            if "gh issue close" in (cmd if isinstance(cmd, str) else " ".join(cmd)):
+                self.closed.append(cmd); return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return inner(cmd, *a, **k)
+
+        def fake_gate(c, rname, rpath, test_cmd):
+            self.gates.append(rname)
+            return (self.results.get(rname, "green"), "boom" if self.results.get(rname, "green") != "green" else "")
+        self.results = {}
+        for p in (mock.patch.object(f, "sh", fake_sh), mock.patch.object(f, "close_gate", fake_gate),
+                  mock.patch("builtins.input", lambda *a: "y")):
+            p.start(); self.addCleanup(p.stop)
+        # a second mapped repo, web, with its own test command
+        self.web_origin, self.web = self.tmp / "web-origin.git", self.tmp / "web"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.web_origin), cwd=self.tmp)
+        self.git("clone", "-q", str(self.web_origin), str(self.web), cwd=self.tmp)
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self.git("config", k, v, cwd=self.web)
+        (self.web / "w.txt").write_text("start\n")
+        self.git("add", ".", cwd=self.web); self.git("commit", "-q", "-m", "start", cwd=self.web); self.git("push", "-q", "-u", "origin", "main", cwd=self.web)
+        self.c["repos"] = {"app": {"path": str(self.repo), "test_cmd": "pytest -q"},
+                           "web": {"path": str(self.web), "test_cmd": "npm test"}}
+        self.c["test_cmd"] = "pytest -q"
+        self.subtask("api", "app", str(self.repo))
+        self.subtask("ui", "web", str(self.web))
+
+    def subtask(self, sub, repo, repo_path, state="approved"):
+        tid = f"7--{sub}"
+        self.forge.save(tid, "spec.json", {"id": sub, "ticket": "7", "jira": "7", "goal": sub, "repo": repo, "owner": False, "depends_on": []})
+        self.forge.set_state(tid, state, rounds=0, branch=f"feat/7-{sub}", repo_path=repo_path, merged=True)
+        return tid
+
+    def close(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try: self.forge.ticket_close(self.c, "7")
+            except SystemExit as e: return out.getvalue() + str(e), True
+        return out.getvalue(), False
+
+    def test_a_red_second_repo_stops_the_close(self):
+        self.results["web"] = "red"
+        out, refused = self.close()
+        self.assertTrue(refused, out)
+        self.assertEqual(self.gates, ["app", "web"])
+        self.assertIn("web origin/main is red", out)
+        self.assertEqual(self.closed, []); self.assertFalse((self.tmp / "tickets" / "7.closed").exists())
+
+    def test_both_repos_green_closes_and_the_comment_names_each_run(self):
+        out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["app", "web"])
+        self.assertIn("pytest -q green on app main; npm test green on web main.", out)
+        self.assertEqual(len(self.closed), 1)
+        self.assertIn("npm test green on web main", self.closed[0])
+
+    def test_the_second_repo_must_be_on_the_base_branch(self):
+        self.git("checkout", "-q", "-b", "feature", cwd=self.web)
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("not main; switch first", out)
+        self.assertEqual(self.closed, [])
+
+    def test_a_withdrawn_subtask_does_not_add_its_repo(self):
+        self.forge.set_state("7--ui", "withdrawn")
+        self.results["web"] = "red"
+        out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["app"])
+        self.assertIn("pytest -q green on main.", out)   # one repo: the comment reads as before
+
+    def test_a_ticket_in_one_repo_runs_its_tests_once_and_keeps_the_old_comment(self):
+        self.forge.save("7--ui", "spec.json", {**self.forge.load("7--ui", "spec.json"), "repo": "app"})
+        self.forge.set_state("7--ui", "approved", repo_path=str(self.repo))
+        out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["app"])
+        self.assertIn("2 subtask(s) merged; pytest -q green on main.", out)
+
+    def test_every_repo_is_checked_before_any_tests_run(self):
+        self.git("checkout", "-q", "-b", "feature", cwd=self.web)
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("not main; switch first", out)
+        self.assertEqual(self.gates, [])   # app is fine, but web's refusal comes before app's tests start
+
+    def test_an_owner_step_without_a_pr_adds_no_repo(self):
+        self.forge.save("7--ui", "spec.json", {**self.forge.load("7--ui", "spec.json"), "owner": True})
+        out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["app"])
+        self.assertIn("pytest -q green on main.", out)
+
+    def test_the_audit_goes_into_the_first_repo_that_was_tested(self):
+        self.c["audit"] = True; audited = []
+        self.forge.save("7--api", "spec.json", {**self.forge.load("7--api", "spec.json"), "owner": True})   # no code: app is not tested
+        with mock.patch.object(self.forge, "write_audit", lambda c, key, rpath, **k: audited.append(rpath)):
+            out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["web"]); self.assertEqual(audited, [str(self.web)])
+
+    def test_with_several_repos_tested_the_audit_still_goes_into_the_first(self):
+        self.c["audit"] = True; audited = []
+        with mock.patch.object(self.forge, "write_audit", lambda c, key, rpath, **k: audited.append(rpath)):
+            out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["app", "web"]); self.assertEqual(audited, [str(self.repo)])
+
+    def test_a_subtask_whose_repo_is_no_longer_mapped_refuses_the_close(self):
+        del self.c["repos"]["web"]   # renamed or removed in forge.json after the work was done
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("7--ui lives in repo 'web', which forge.json no longer maps", out)
+        self.assertEqual(self.gates, []); self.assertEqual(self.closed, [])   # not tested in app instead, not closed
+
+    def test_a_failed_fetch_in_the_second_repo_refuses_the_close(self):
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"), cwd=self.web)
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn(f"git fetch origin main failed in {self.web}", out)
+        self.assertEqual(self.closed, [])
+
+    def test_commits_not_on_origin_in_the_second_repo_refuse_the_close(self):
+        (self.web / "w.txt").write_text("local only\n")
+        self.git("commit", "-q", "-am", "local", cwd=self.web)
+        out, refused = self.close()
+        self.assertTrue(refused, out); self.assertIn("not on origin", out)
+        self.assertEqual(self.closed, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1204,6 +1204,26 @@ def close_gate(c, rname, rpath, test_cmd):
         shutil.rmtree(wt, ignore_errors=True)
         sh(["git", "worktree", "prune"], cwd=rpath, check=False)
 
+def close_base_ref(c, key, rpath, retry):
+    """The checks before the tests at ticket close, for one repo: it is on the base branch, origin's copy is fetched, your branch has nothing origin lacks.
+    Returns the ref the tests run on."""
+    cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
+    if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
+    fetched = fetch_base(c, rpath)
+    if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
+        die(f"git fetch origin {c['base_branch']} failed in {rpath}, so the tests could run on old code; not closing {key}: {' '.join(fetched.stderr.split())[-200:]}\nFix that, then {retry}.")
+    sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))   # your checkout only: the tests run on ref
+    ref = base_ref(c, rpath)
+    if ref != c["base_branch"]:   # work merged and marked --merged but never pushed would close untested
+        base = c["base_branch"]
+        count = lambda span: int(sh(["git", "rev-list", "--count", span], cwd=rpath).stdout)
+        ahead = count(f"{ref}..{base}")
+        if ahead:
+            fix = (f"They have diverged: compare with git log {ref}..{base}. If origin already has the work, keep a copy (git branch {base}-backup) and git reset --keep {ref}; if not, merge it on origin."
+                   if count(f"{base}..{ref}") else f"Push them (git push origin {base}) or move them to another branch.")
+            die(f"{ahead} commit(s) on your {base} in {rpath} are not on origin, so they would not be tested; not closing {key}.\n{fix}\nThen {retry}.")
+    return ref
+
 def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     tickets_dir()   # before the tests, the PR and the tracker close: the marker is written last
     if superseded_by:
@@ -1223,30 +1243,27 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
         except (OSError, CannotCheck) as e: unchecked.append(f"{t}: {e}")
     if unchecked: die(f"could not check whether these are merged, so nothing is closed: {'; '.join(unchecked)}. Fix that and close again (a subtask without a PR that you know is merged: forge approve <id> --merged)")
     if unmerged: die(f"not merged into {c['base_branch']} yet: {', '.join(unmerged)}. Merge and close again; if the code is already there and forge cannot see it: forge approve <id> --merged")
-    rname, rpath, test_cmd, _ = repo_for(c, tasks[0][1])
-    cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
-    if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
-    fetched = fetch_base(c, rpath)
-    if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
-        die(f"git fetch origin {c['base_branch']} failed in {rpath}, so the tests could run on old code; not closing {key}: {' '.join(fetched.stderr.split())[-200:]}\nFix that, then {retry}.")
-    sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))   # your checkout only: the tests run on ref
-    ref = base_ref(c, rpath)
-    if ref != c["base_branch"]:   # work merged and marked --merged but never pushed would close untested
-        base = c["base_branch"]
-        count = lambda span: int(sh(["git", "rev-list", "--count", span], cwd=rpath).stdout)
-        ahead = count(f"{ref}..{base}")
-        if ahead:
-            fix = (f"They have diverged: compare with git log {ref}..{base}. If origin already has the work, keep a copy (git branch {base}-backup) and git reset --keep {ref}; if not, merge it on origin."
-                   if count(f"{base}..{ref}") else f"Push them (git push origin {base}) or move them to another branch.")
-            die(f"{ahead} commit(s) on your {base} in {rpath} are not on origin, so they would not be tested; not closing {key}.\n{fix}\nThen {retry}.")
-    print(f"running {test_cmd} on {rname} {ref}…", flush=True)
-    status, tail = close_gate(c, rname, rpath, test_cmd)
-    if status != "green": print(tail[-2000:]); die(f"{ref} is {status}; not closing {key}")
+    gate_repos = []   # each repo with code among the subtasks that are not withdrawn, in the order they first appear (#59)
+    for t, spec, st in tasks:
+        if st.get("state") == "withdrawn" or (spec.get("owner") and not st.get("pr_url")): continue   # no code there to test
+        if spec.get("repo") and spec["repo"] not in repos(c):   # repo_for would quietly test the first repo instead
+            die(f"{t} lives in repo {spec['repo']!r}, which forge.json no longer maps ({', '.join(repos(c))}); not closing {key}. Map it again, then {retry}.")
+        info = repo_for(c, spec)
+        if info[0] not in [g[0] for g in gate_repos]: gate_repos.append(info)
+    if not gate_repos: gate_repos = [repo_for(c, tasks[0][1])]
+    several = len(gate_repos) > 1
+    refs = [close_base_ref(c, key, rpath, retry) for _, rpath, _, _ in gate_repos]   # every repo is checked before any tests start
+    for (rname, rpath, test_cmd, _), ref in zip(gate_repos, refs):
+        print(f"running {test_cmd} on {rname} {ref}…", flush=True)
+        status, tail = close_gate(c, rname, rpath, test_cmd)
+        if status != "green": print(tail[-2000:]); die(f"{rname + ' ' if several else ''}{ref} is {status}; not closing {key}")
+    rname, rpath, test_cmd, _ = gate_repos[0]   # the audit is written into the first repo, as before
+    tested = "; ".join(f"{cmd} green on {name} {c['base_branch']}" for name, _, cmd, _ in gate_repos) if several else f"{test_cmd} green on {c['base_branch']}"
     prs = [st.get("pr_url") for t, s, st in tasks if st.get("pr_url")]
     wd = [t for t, s, st in tasks if st.get("state") == "withdrawn"]
     def closing(prs):
         """The closing comment with secrets masked, not yet redacted."""
-        body = f"{len(tasks) - len(wd)} subtask(s) merged; {test_cmd} green on {c['base_branch']}.\n" + "\n".join(f"- {p}" for p in prs)
+        body = f"{len(tasks) - len(wd)} subtask(s) merged; {tested}.\n" + "\n".join(f"- {p}" for p in prs)
         if wd:
             logged = next((x for x in reversed((load(wd[0], "state.json") or {}).get("round_log", [])) if x.get("outcome") == "withdrawn"), {})
             why = reason or logged.get("reason", "")   # recorded by an earlier close that was approved but did not merge
@@ -4055,7 +4072,7 @@ Sends the task back. defect = code wrong (false accept if the tech lead had appr
 --repo NAME moves the task to another mapped repo (its files turned out to live there): the old worktree and branch are dropped and it starts fresh in the new repo.""",
   "ticket": """forge ticket KEY | close KEY
 ticket KEY     fetch the issue (title, body, comments) into tickets/KEY.md
-close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the repo's tests on origin's main, closes the issue with the PR list. Nothing else closes issues.
+close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the tests of every repo the subtasks live in on origin's main (all must be green), closes the issue with the PR list. Nothing else closes issues.
 close KEY --superseded-by NEW --reason "..."
                same, but owner steps still open (no PR) are withdrawn: their acceptance criterion moved to issue NEW. The audit and the closing comment record the reason. Worker subtasks must still be approved.""",
   "clean": "forge clean <id> | --done\nRemoves worktrees (and branches if not approved). --done cleans every approved task. Safe after a merge.",
