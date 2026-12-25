@@ -4070,7 +4070,7 @@ Sends the task back. defect = code wrong (false accept if the tech lead had appr
 --repo NAME moves the task to another mapped repo (its files turned out to live there): the old worktree and branch are dropped and it starts fresh in the new repo.""",
   "ticket": """forge ticket KEY | close KEY
 ticket KEY     fetch the issue (title, body, comments) into tickets/KEY.md
-close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the repo's tests on origin's main, closes the issue with the PR list. Nothing else closes issues.
+close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the tests of every repo the subtasks live in on origin's main (all must be green), closes the issue with the PR list. Nothing else closes issues.
 close KEY --superseded-by NEW --reason "..."
                same, but owner steps still open (no PR) are withdrawn: their acceptance criterion moved to issue NEW. The audit and the closing comment record the reason. Worker subtasks must still be approved.""",
   "clean": "forge clean <id> | --done\nRemoves worktrees (and branches if not approved). --done cleans every approved task. Safe after a merge.",

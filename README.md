@@ -135,7 +135,7 @@ Inside the sandbox:
 
 **A repository inside a worktree.** Sandboxed code can make a folder with a `.git` of its own, and any git that enters it, as you, would run what its config names. forge stops a task whose worktree holds one (`failed`, with the folder named; at `forge approve` too, since the tests and the reviewer write there after the diff is taken), and its git does not enter a nested repository (`diff.ignoreSubmodules`). Remove the folder, then `forge reject` the task: nobody has reviewed that round, so `forge review` shows only why and `forge approve` waits until a round has run again. The diff you review is made with `--text`, so a `.gitattributes` line cannot turn it into "Binary files differ"; a real binary file shows as its bytes. A file git cannot diff is named in `patch.diff` with the reason; if git itself fails, forge stops. `forge review` prints control and invisible characters in the agents' text and diff as `<U+XXXX>`, so they cannot erase or conceal lines in your terminal.
 
-**The test run at `forge ticket close`** happens in a throwaway checkout of origin's base branch (the local one if there is no origin; nothing closes if the fetch fails, or if your local base branch has commits that are not on origin), not in your own checkout, so what a test leaves behind (ignored files, `node_modules`) is thrown away. Whatever a run leaves running is stopped when the run ends, as long as it stays in the run's process group; a process that starts its own session can outlive it. `kill` and a closed terminal stop a run too (`nohup` keeps it going, as before).
+**The test run at `forge ticket close`** covers every repo the ticket's subtasks live in (owner steps without a PR and withdrawn subtasks add none). Every repo is checked first, then each one's tests run, and nothing closes if any is red; the closing comment names what ran in each repo. Each run happens in a throwaway checkout of origin's base branch (the local one if there is no origin; nothing closes if the fetch fails, or if your local base branch has commits that are not on origin), not in your own checkout, so what a test leaves behind (ignored files, `node_modules`) is thrown away. Whatever a run leaves running is stopped when the run ends, as long as it stays in the run's process group; a process that starts its own session can outlive it. `kill` and a closed terminal stop a run too (`nohup` keeps it going, as before).
 
 **What an agent loads.** Only what forge gives it, with isolation on or off:
 - Built-in tools: the role's list, nothing else (the tech lead's WebSearch and WebFetch only with `"tech_lead_web": true`). The roles that only read (refiner, planner, tech lead, reviewer, discovery) have no Edit or Write.
@@ -270,7 +270,7 @@ forge reject <id> --tag defect "why"   # back to the worker; tags: defect|spec|s
 forge next 42                       # refine → answers → plan, stops at plan approve
 forge approve <id> --merge          # commit, push, PR, squash-merge, pull main
 forge approve <id> --merged         # you merged it outside forge: releases the tasks waiting on it
-forge ticket close 42               # all subtasks approved and merged → test main → close issue
+forge ticket close 42               # all subtasks approved and merged → test main in every repo of the ticket → close issue
 forge clean --done                  # drop worktrees of approved tasks
 forge status --digest               # posts the Slack digest (hourly cron for a "standup")
 forge finance report --post         # weekly cron: spend + run-cost report
