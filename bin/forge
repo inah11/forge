@@ -1246,6 +1246,8 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
     gate_repos = []   # each repo with code among the subtasks that are not withdrawn, in the order they first appear (#59)
     for t, spec, st in tasks:
         if st.get("state") == "withdrawn" or (spec.get("owner") and not st.get("pr_url")): continue   # no code there to test
+        if spec.get("repo") and spec["repo"] not in repos(c):   # repo_for would quietly test the first repo instead
+            die(f"{t} lives in repo {spec['repo']!r}, which forge.json no longer maps ({', '.join(repos(c))}); not closing {key}. Map it again, then {retry}.")
         info = repo_for(c, spec)
         if info[0] not in [g[0] for g in gate_repos]: gate_repos.append(info)
     if not gate_repos: gate_repos = [repo_for(c, tasks[0][1])]
