@@ -489,6 +489,13 @@ class CloseTestsEveryRepoTest(DependencyCase):
         self.assertFalse(refused, out)
         self.assertEqual(self.gates, ["web"]); self.assertEqual(audited, [str(self.web)])
 
+    def test_with_several_repos_tested_the_audit_still_goes_into_the_first(self):
+        self.c["audit"] = True; audited = []
+        with mock.patch.object(self.forge, "write_audit", lambda c, key, rpath, **k: audited.append(rpath)):
+            out, refused = self.close()
+        self.assertFalse(refused, out)
+        self.assertEqual(self.gates, ["app", "web"]); self.assertEqual(audited, [str(self.repo)])
+
     def test_a_failed_fetch_in_the_second_repo_refuses_the_close(self):
         self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"), cwd=self.web)
         out, refused = self.close()
