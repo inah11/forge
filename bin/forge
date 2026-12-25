@@ -370,10 +370,50 @@ def shared_temps():
     # files (also when TMPDIR says otherwise), caches of every app (C), data of system services (0) and code-signing clones (X)
     return [_real(p) for p in paths]
 
+XCRUN = "/usr/bin/xcrun"
+XCODE_SELECT = "/usr/bin/xcode-select"
+WARM_TIMEOUT = 60   # seconds for the whole fill; it took 0.6 s for the 134 tools of the Command Line Tools
+_warmed = None   # (size, modified time) of the cache file right after the last fill; None before the first
+
+def cache_file():
+    return os.path.join(os.confstr(DARWIN_TEMP), "xcrun_db")
+
+def _cache_stamp():
+    try: st = os.stat(cache_file())
+    except OSError: return ()   # not there (yet)
+    return (st.st_size, st.st_mtime_ns)
+
+def warm_tool_cache():
+    """Apple's git, python3, clang and the like look up the real tool in one file in your temporary folder (xcrun_db), and add a
+    tool that is not in it yet by creating a new file next to it. The sandbox must not be allowed to (your own, unsandboxed git
+    and python3 read that file to decide which program to run), so each tool that was never looked up printed `couldn't create
+    cache file` into every sandboxed run. Here, outside the sandbox, forge looks up every tool of the developer folder, and again
+    whenever the file is not as forge left it (something resets it: forge loop runs for days in one process). Running Apple's
+    tools, or this, leaves a filled file as it was, so it costs a stat otherwise. Lookups with another SDK or toolchain than the default (`--sdk iphoneos`) can still print it. Names that start with
+    `-` are skipped: xcrun would read them as options. A failure is said and stops nothing: the cost is the noise."""
+    global _warmed
+    if sys.platform != "darwin" or _warmed == _cache_stamp(): return
+    try:
+        deadline = time.monotonic() + WARM_TIMEOUT
+        r = subprocess.run([XCODE_SELECT, "-p"], capture_output=True, text=True, timeout=WARM_TIMEOUT)
+        dev = r.stdout.strip()
+        if r.returncode != 0 or not os.path.isabs(dev): raise OSError(f"xcode-select -p gave {dev!r}")
+        names = set()
+        for rel in ("usr/bin", "Toolchains/XcodeDefault.xctoolchain/usr/bin"):
+            folder = os.path.join(dev, rel)
+            if os.path.isdir(folder):
+                names |= {n for n in os.listdir(folder) if not n.startswith("-") and os.path.isfile(os.path.join(folder, n)) and os.access(os.path.join(folder, n), os.X_OK)}
+        for n in sorted(names): subprocess.run([XCRUN, "--find", n], capture_output=True, timeout=max(deadline - time.monotonic(), 0.1))
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"forge: could not fill Apple's tool cache ({e}); Apple's tools may print \"couldn't create cache file\" in sandboxed runs", file=sys.stderr)
+    _warmed = _cache_stamp()   # also after a failure: said once, not on every run, until the file changes
+
 def tool_cache():
     """One file in a shared temporary folder that stays readable: where Apple's git, python3 and the like look up the real
-    tool. Without it each run prints an error into the output."""
-    return [_real(os.path.join(os.confstr(DARWIN_TEMP), "xcrun_db"))] if sys.platform == "darwin" else []
+    tool. Without it each run prints an error into the output. Filled first (warm_tool_cache): the sandbox only reads it."""
+    if sys.platform != "darwin": return []
+    warm_tool_cache()
+    return [_real(cache_file())]
 
 @_or_stop
 def drop_task_homes():
