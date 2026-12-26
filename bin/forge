@@ -570,12 +570,11 @@ def _forge_file(name, data, mode=None):
 # Apple's mktemp builds the path of a plain call, and of -t, from the per-user temporary folder and ignores TMPDIR; the sandbox does
 # not open that folder, so such a call fails with "Operation not permitted" (issue 40). This one comes first on PATH inside the sandbox
 # and points those calls at the run's own TMPDIR; a call that names a template runs as written, and a -p of the script's own comes after ours, so it wins.
-# shortcut: a long option (--tmpdir ...) is passed through as written, so such a call keeps the per-user folder; handle it if scripts use it.
 MKTEMP_WRAPPER = b"""#!/bin/sh
 real=/usr/bin/mktemp
 [ -n "$TMPDIR" ] || exec $real "$@"
-for a in "$@"; do case "$a" in --*) exec $real "$@";; esac; done
 plain() {
+    for a in "$@"; do shift; case "$a" in --?*) ;; *) set -- "$@" "$a";; esac; done
     OPTIND=1
     while getopts ":dp:qt:u" o; do :; done
     shift $((OPTIND - 1))

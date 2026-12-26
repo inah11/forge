@@ -32,6 +32,21 @@ class GateMktempTest(SandboxCase):
         self.assertEqual(len(made), 5, lines)
         for path in made: self.assertTrue(path.startswith(tmpdir.rstrip("/") + "/"), (path, tmpdir))
 
+    def test_the_long_forms_of_the_options_land_there_too(self):
+        status, lines = self.run_script('echo "$TMPDIR"; mktemp --directory; mktemp --quiet; mktemp --dry-run; mktemp --tmpdir\n')
+        self.assertEqual(status, "green", lines)
+        tmpdir, made = lines[0], lines[1:]
+        self.assertEqual(len(made), 4, lines)
+        for path in made: self.assertTrue(path.startswith(tmpdir.rstrip("/") + "/"), (path, tmpdir))
+
+    def test_a_long_option_before_a_template_keeps_the_template(self):
+        status, lines = self.run_script('echo "$PWD"; mktemp --quiet "$PWD/keep.XXXXXX"; mktemp --directory rel.XXXXXX; mktemp --dry-run "$PWD/dry.XXXXXX"\n')
+        self.assertEqual(status, "green", lines)
+        pwd, absolute, relative, dry = lines
+        self.assertTrue(absolute.startswith(pwd + "/keep."), lines)
+        self.assertTrue(relative.startswith("rel.") and "/" not in relative, lines)
+        self.assertTrue(dry.startswith(pwd + "/dry."), lines)
+
     def test_a_template_or_a_folder_of_the_scripts_own_is_kept(self):
         status, lines = self.run_script('echo "$PWD"; mktemp "$PWD/keep.XXXXXX"; mktemp rel.XXXXXX; mktemp -p "$PWD"; mktemp -d "$PWD/dir.XXXXXX"\n')
         self.assertEqual(status, "green", lines)
