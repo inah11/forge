@@ -558,12 +558,41 @@ def java_options(h):
     """Java ignores HOME and TMPDIR: point its home and temp folders into the sandbox home too."""
     return f'"-Duser.home={h}" "-Djava.io.tmpdir={h / "tmp"}"'
 
-def _forge_file(name, data):
+def _forge_file(name, data, mode=None):
     """A file in forge's sandbox folder that sandboxed commands read and cannot write, replaced whole."""
-    base = sandbox_dir(); fd, tmp = tempfile.mkstemp(prefix=".new-", dir=base)
+    dest = sandbox_dir() / name; dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".new-", dir=dest.parent)
     with os.fdopen(fd, "wb") as f: f.write(data)
-    os.replace(tmp, base / name)
-    return base / name
+    if mode: os.chmod(tmp, mode)
+    os.replace(tmp, dest)
+    return dest
+
+# Apple's mktemp builds the path of a plain call, and of -t, from the per-user temporary folder and ignores TMPDIR; the sandbox does
+# not open that folder, so such a call fails with "Operation not permitted" (issue 40). This one comes first on PATH inside the sandbox
+# and points those calls at the run's own TMPDIR; any call that names a template or a -p folder runs as written, so nothing else moves.
+# shortcut: a long option (--tmpdir ...) is passed through as written, so such a call keeps the per-user folder; handle it if scripts use it.
+MKTEMP_WRAPPER = b"""#!/bin/sh
+real=/usr/bin/mktemp
+[ -n "$TMPDIR" ] || exec $real "$@"
+for a in "$@"; do case "$a" in --*) exec $real "$@";; esac; done
+plain() {
+    own=
+    OPTIND=1
+    while getopts ":dp:qt:u" o; do case "$o" in p) own=1;; esac; done
+    shift $((OPTIND - 1))
+    [ $# -eq 0 ] && [ -z "$own" ]
+}
+if plain "$@"; then exec $real -p "$TMPDIR" "$@"; fi
+exec $real "$@"
+"""
+
+def sandbox_bin():
+    """forge's folder of programs that come first on PATH inside the sandbox, with the mktemp above: macOS only."""
+    d = sandbox_dir() / "bin"
+    try: current = (d / "mktemp").read_bytes()
+    except OSError: current = None
+    if current != MKTEMP_WRAPPER or not os.access(d / "mktemp", os.X_OK): _forge_file("bin/mktemp", MKTEMP_WRAPPER, 0o755)
+    return d
 
 def sandbox_gitconfig():
     return _forge_file("gitconfig", b"[core]\n\texcludesFile = /dev/null\n")
@@ -581,6 +610,7 @@ def sandbox_exports(c, home=None):
     lines += [f"export {k}={shlex.quote(v)}" for k, v in {**env, **mine}.items()]
     # the sandbox may set JAVA_TOOL_OPTIONS itself (its proxy agent), so these are appended
     lines.append(f'export JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}}"{shlex.quote(" " + java)}')
+    if sys.platform == "darwin": lines.append(f'export PATH={shlex.quote(str(sandbox_bin()))}:"$PATH"')
     return "\n".join(lines) + "\n"
 
 def sandbox_env_file(c, home=None):
@@ -626,7 +656,7 @@ def sandbox_paths(c, cwd, also_read=(), box_home=None):
     plans = [_real(c["plans_dir"])] if c.get("plans_dir") else []
     deny = [str(home), str(account), str(forge)] + shared_temps() + plans + [_real(p) for p in s.get("deny_read", [])]
     box = box_home or agent_home(c, cwd)
-    own = [str(box), str(env_file_of(box)), str(sandbox_dir() / "gitconfig")] + tool_cache()
+    own = [str(box), str(env_file_of(box)), str(sandbox_dir() / "gitconfig")] + tool_cache() + ([str(sandbox_bin())] if sys.platform == "darwin" else [])
     return list(dict.fromkeys(deny)), list(dict.fromkeys(asked + own))
 
 def submodule_pointers(root, depth=0):
