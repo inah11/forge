@@ -41,6 +41,11 @@ class GateMktempTest(SandboxCase):
         self.assertTrue(own_folder.startswith(pwd + "/"), lines)
         self.assertTrue(directory.startswith(pwd + "/dir."), lines)
 
+    def test_without_a_tmpdir_a_call_runs_as_written(self):
+        status, text = self.gate("env TMPDIR= mktemp")[:2]
+        self.assertNotEqual(status, "green")
+        self.assertIn("/var/folders", text)   # the per-user folder, as before; not a made-up path at the root
+
     def test_the_per_user_folder_stays_closed(self):
         status, text = self.gate("/usr/bin/mktemp -t pre")[:2]
         self.assertNotEqual(status, "green")
