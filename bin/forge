@@ -167,6 +167,13 @@ def extract_json(text):
         start = text.find("{", start + 1)
     raise ValueError("no parseable JSON object in output")
 
+def reply_json(stdout):
+    """The JSON object in a model CLI's reply, or None when the reply holds none (not JSON, no "result" text, no object in it)."""
+    try:
+        out = json.loads(stdout); text = out.get("result") if isinstance(out, dict) else None
+        return extract_json(text) if isinstance(text, str) else None
+    except ValueError: return None
+
 TIERS = ["low", "medium", "high"]
 def model_for(c, role, complexity="medium", rounds=0):
     """role: planner|worker|reviewer. Workers escalate one tier per rework round."""
@@ -1313,7 +1320,7 @@ def render_refine_md(key, r):
     """The refinement as Markdown, for `refine show`, the end of `forge refine` and refine.md. The refiner's words are written from ticket
     text other people wrote, so each field is shown as `post` shows it (hidden content marked) and on one line: nothing can fake a line."""
     shown = lambda v: squeezed(reveal(str(v)))
-    L = [f"# {key} — refinement", "", f"verdict: {shown(r['verdict'])}   accepted: {r.get('_accepted', False)}", "", shown(r.get("summary", "")), ""]
+    L = [f"# {key} — refinement", "", f"verdict: {shown(r.get('verdict', 'NOT_READY'))}" + (f" (the refiner said: {shown(r['_verdict_was'])})" if r.get("_verdict_was") is not None else "") + f"   accepted: {r.get('_accepted', False)}", "", shown(r.get("summary", "")), ""]
     if ignored_note(key, r): L += [ignored_note(key, r), ""]
     if r.get("questions"):
         L += ["## Questions"] + [f"{shown(q['n'])}. [{shown(q['to'])}] {shown(q['question'])}  — _{shown(q.get('why',''))}_" for q in r["questions"]] + [""]
@@ -1348,6 +1355,8 @@ def clean_questions(r, fresh=False):
         for k in [k for k in r if k.startswith("_")]: del r[k]
         if isinstance(r.get("proposed_edits"), list):
             r["proposed_edits"] = [{k: v for k, v in e.items() if not k.startswith("_")} if isinstance(e, dict) else e for e in r["proposed_edits"]]
+    if r.get("verdict") not in ("READY", "NOT_READY"):   # a reply with no verdict must not pass for READY, nor crash the render
+        r["_verdict_was"] = r.get("verdict"); r["verdict"] = "NOT_READY"
     raw = r.get("questions") or []
     if not isinstance(raw, list): r["_questions_not_a_list"] = True; r.setdefault("_ignored", []).append(raw); raw = []
     ok, bad = [], []
@@ -1366,11 +1375,41 @@ def clean_questions(r, fresh=False):
     r["questions"] = ok
     return r
 
+def clean_plan_questions(plan):
+    """The planner's questions as numbered objects. A plain string is a question to the tech lead; a question with no usable number (or one
+    already taken) gets the next free one. Entries with no question text move to plan["_ignored_questions"], never deleted, and a questions
+    value that is not a list moves there whole; `forge plan approve` stops on either until you revise the plan or pass --force."""
+    if "questions" not in plan: return plan
+    raw = plan["questions"] or []
+    if not isinstance(raw, list): plan["_questions_not_a_list"] = True; plan.setdefault("_ignored_questions", []).append(raw); raw = []
+    ok, bad, taken = [], [], set()
+    for q in raw:
+        if isinstance(q, str) and q.strip(): q = {"to": "tech-lead", "question": q}
+        if not (isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip()): bad.append(q); continue
+        n = question_number(q.get("n"))
+        if n in taken: n = None
+        if n is not None: taken.add(n)
+        ok.append(dict(q, n=n))
+    free = max(taken, default=0)
+    for q in ok:
+        if q["n"] is None: free += 1; q["n"] = free
+    if bad: plan.setdefault("_ignored_questions", []).extend(bad)
+    plan["questions"] = ok
+    return plan
+
+def plan_ignored_note(plan):
+    n = len(plan.get("_ignored_questions") or []) - (1 if plan.get("_questions_not_a_list") else 0)
+    what = ([f"ignored {n} malformed planner question(s)"] if n > 0 else []) + \
+           (["ignored: the planner's questions were not a list"] if plan.get("_questions_not_a_list") else [])
+    return "; ".join(what) + " (kept under _ignored_questions in plan.json)" if what else ""
+
 def ignored_note(key, r):
     n = len(r.get("_ignored") or []) - (1 if r.get("_questions_not_a_list") else 0)
     what = ([f"ignored {n} malformed question(s)"] if n > 0 else []) + \
            (["ignored the refiner's questions: the questions were not a list"] if r.get("_questions_not_a_list") else [])
-    return "; ".join(what) + f" (kept under _ignored in refine.json; the refiner's raw output is in logs/refine-{key}.log)" if what else ""
+    notes = (["; ".join(what) + " (kept under _ignored in refine.json)"] if what else []) + \
+            (["the refiner gave no READY/NOT_READY verdict; treated as NOT_READY (what it said is kept as _verdict_was)"] if "_verdict_was" in r else [])
+    return "; ".join(notes) + f"; the refiner's raw output is in logs/refine-{key}.log" if notes else ""
 
 def load_refine(c, key):
     p = refine_path(c, key, "refine.json")
@@ -1551,10 +1590,7 @@ def cmd_refine(args):
     (LOGS / f"refine-{key}.log").write_text(res.stdout + "\n--- stderr ---\n" + res.stderr)
     if res.returncode != 0: die(f"refiner failed, see logs/refine-{key}.log")
     ledger_record("refiner", model, key, res.stdout)
-    try:
-        out = json.loads(res.stdout)
-        r = extract_json(out["result"]) if isinstance(out, dict) and isinstance(out.get("result"), str) else None
-    except ValueError: r = None
+    r = reply_json(res.stdout)
     if not isinstance(r, dict): die(f"the refiner's reply holds no JSON object; see logs/refine-{key}.log")
     clean_questions(r, fresh=True)
     prev = load_refine(c, key) or {}
@@ -1597,8 +1633,15 @@ def techlead_answers(c, key, ticket_text, questions, rpath):
     (LOGS / f"techlead-{key}.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
     if r.returncode != 0: die(f"tech lead failed, see logs/techlead-{key}.log")
     ledger_record("tech-lead", model, key, r.stdout)
-    out = extract_json(json.loads(r.stdout).get("result", ""))
-    return {p["n"]: p for p in out.get("proposals", [])}
+    out = reply_json(r.stdout) or die(f"the tech lead's reply holds no JSON object; see logs/techlead-{key}.log")
+    raw = out.get("proposals", []); proposals, bad = {}, 0
+    if not isinstance(raw, list): raw, bad = [], 1
+    for p in raw:
+        n = question_number(p.get("n")) if isinstance(p, dict) else None
+        if n is None: bad += 1
+        else: proposals.setdefault(n, p)   # the first proposal for a number wins
+    if bad: print(f"ignored {bad} malformed tech-lead proposal(s) (the reply is in logs/techlead-{key}.log)")
+    return proposals
 
 def answer_walkthrough(questions, proposals, auto=False):
     """One question at a time. Enter/a accept, text replaces, h leaves it for the human, q stops. Returns (answers, left).
@@ -1667,7 +1710,6 @@ def direct_answer(c, key, n, text, kind):
         print(f"{key}: question {n} answered; open: {open_ or 'none'}" + ("" if open_ else f"\nnext: forge refine {key} (re-reads the answers; expect READY) or forge refine accept {key}"))
     else:
         plan = read_plan(c, key); qs = plan.get("questions") or []
-        qs = [q if isinstance(q, dict) else {"n": i + 1, "to": "tech-lead", "question": str(q)} for i, q in enumerate(qs)]
         q = next((q for q in qs if str(q.get("n")) == str(n)), None) or die(f"no question {n} in {key}'s plan")
         if not post_answers(c, key, [(n, text)], "Answer to planner question (owner):"): die(f"answer to question {n} not posted (reason above); nothing recorded")
         plan["_owner_answers"] = plan.get("_owner_answers", []) + [{"n": n, "answer": text, "t": now()}]
@@ -1693,7 +1735,6 @@ def refine_answer(c, key, auto=False):
 def plan_answer(c, key, auto=False):
     plan = read_plan(c, key); qs = plan.get("questions") or []
     if not qs: print("no open planner questions"); return True
-    qs = [q if isinstance(q, dict) else {"n": i + 1, "to": "tech-lead", "question": str(q)} for i, q in enumerate(qs)]
     ticket = Path(plan["_ticket"]).read_text(); rpath = repos(c).get(plan.get("_repo")) or c["repo"]
     props = techlead_answers(c, key, ticket, qs, rpath)
     answers, left = answer_walkthrough(qs, props, auto)
@@ -2062,8 +2103,10 @@ def cmd_init(_):
 
 def render_plan_md(key, plan):
     L = [f"# {key} — {plan.get('title','')}", "", f"ready: {plan.get('ready', True)}   status: {plan.get('_status','draft')}", ""]
+    if plan_ignored_note(plan): L += [plan_ignored_note(plan), ""]
     if plan.get("questions"):
-        L += ["## Questions for the human"] + [f"- {q}" for q in plan["questions"]] + [""]
+        L += ["## Questions for the human (answer with: forge plan answer KEY N \"...\")"] + \
+             [f"{q.get('n', '?')}. [{q.get('to', '?')}] {q.get('question')}" if isinstance(q, dict) else f"- {q}" for q in plan["questions"]] + [""]
     ctx = plan.get("context", {})
     if ctx:
         L += ["## Context", "key files:"] + [f"- {k}" for k in ctx.get("key_files", [])]
@@ -2083,6 +2126,7 @@ def render_plan_md(key, plan):
 
 def write_plan(c, key, plan, ticket_path):
     d = plans_dir(c) / key; d.mkdir(exist_ok=True)
+    clean_plan_questions(plan)
     plan["_key"] = key; plan["_ticket"] = str(ticket_path); plan.setdefault("_status", "draft"); plan["_updated"] = now()
     (d / "plan.json").write_text(json.dumps(plan, indent=2))
     (d / "plan.md").write_text(render_plan_md(key, plan))
@@ -2091,7 +2135,7 @@ def write_plan(c, key, plan, ticket_path):
 def read_plan(c, key):
     p = plans_dir(c) / key / "plan.json"
     if not p.exists(): die(f"no plan for {key} (looked in {p})")
-    return json.loads(p.read_text())
+    return clean_plan_questions(json.loads(p.read_text()))
 
 def run_planner(c, ticket_text, prev=None, feedback=None, repo=None):
     stamp = datetime.now().strftime("%m%d-%H%M%S")
@@ -2105,7 +2149,7 @@ def run_planner(c, ticket_text, prev=None, feedback=None, repo=None):
     (LOGS / f"plan-{stamp}.log").write_text(r.stdout + "\n--- stderr ---\n" + r.stderr)
     if r.returncode != 0: die(f"planner failed, see logs/plan-{stamp}.log")
     ledger_record("planner", model_for(c, "planner"), stamp, r.stdout)
-    return extract_json(json.loads(r.stdout).get("result", ""))
+    return reply_json(r.stdout) or die(f"the planner's reply holds no JSON object; see logs/plan-{stamp}.log")
 
 def cmd_plan(args):
     if not args: die("usage: forge plan <ticket.md|KEY> [--repo NAME] | show KEY | revise KEY \"feedback\" | extend KEY \"defect\" [--defect-in sub1,sub2] | approve KEY | withdraw KEY | list")
@@ -2183,6 +2227,9 @@ def cmd_plan(args):
     if sub == "approve":
         key = args[1]; plan = read_plan(c, key)
         if plan.get("_status") == "approved": die(f"{key} already approved")
+        if plan_ignored_note(plan) and "--force" not in args:   # a lost question may be the one that matters
+            die(f"{key}'s plan has planner output forge ignored: {plan_ignored_note(plan)}. Read it, then forge plan revise {key} \"feedback\" to have it asked again, or forge plan approve {key} --force to go on without it"
+                + ("; --force also passes the other stop: the planner says the plan is not ready (open questions)" if not plan.get("ready", True) else ""))
         names = list(repos(c)); warn = []
         for st in plan.get("subtasks", []):
             if st.get("repo") and st["repo"] not in names: die(f"subtask {squeezed(st['id'])} names repo '{squeezed(st['repo'])}', which forge.json does not map ({', '.join(names)})")
@@ -2245,6 +2292,7 @@ def cmd_plan(args):
 
 def _plan_report(key, plan, d):
     print(f"\nplan -> {d/'plan.md'}   (nothing runs until: forge plan approve {key})")
+    if plan_ignored_note(plan): print(f"\n!! {plan_ignored_note(plan)}\n   forge plan approve {key} stops until you revise the plan or pass --force")
     if plan.get("questions"):
         print(f"\nPLANNER HAS {len(plan['questions'])} QUESTION(S):   → forge plan answer {key}")
         for q in plan["questions"]:
@@ -4033,7 +4081,7 @@ answer KEY     tech lead drafts answers to the planner's questions, you confirm,
 answer KEY N "text"   answer planner question N yourself (no agents); then plan revise KEY
 revise KEY     re-plan with your feedback in prose
 extend KEY     after a merge turned out defective: planner adds NEW subtasks only; --defect-in records which subtasks produced it (false-accept count)
-approve KEY    turns subtasks into tasks; owner subtasks get state owner; the loop may now start workers. CHECK THE REPO COLUMN in forge status first.
+approve KEY    stops while the planner's questions were ignored as malformed (revise the plan, or --force); turns subtasks into tasks; owner subtasks get state owner; the loop may now start workers. CHECK THE REPO COLUMN in forge status first.
 withdraw KEY   undo approve: stops any running worker, removes worktrees and the tasks; plan is a draft again
 Nothing runs until approve.""",
   "refine": """forge refine KEY | show | post | accept | answer KEY [--auto]

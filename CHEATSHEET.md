@@ -83,6 +83,7 @@ Phone attached and authorised, server answering, `adb reverse` in place. Each fa
 | it prints | do |
 |---|---|
 | `stopping: a refinement question needs you` | `forge refine answer 3`, answer the ones marked NEEDS YOU, then `forge next 3` |
+| `ignored N malformed ...` or `treated as NOT_READY` (refiner, planner or tech lead) | the model's reply had a part forge cannot use; it is kept in `refine.json` / `plan.json` (`_ignored`, `_ignored_questions`) and the log named in the message. `forge refine KEY` or `forge plan revise KEY "..."` asks again; `forge plan approve` stops until you do, or pass `--force` |
 | `left for you (N)` after an answer round | each kept question is printed with what it needs; answer it yourself with `forge refine answer 3 N "..."` (or `forge plan answer 3 N "..."`), no agents run; then `forge next 3` |
 | `still NOT_READY after 3 round(s)` | `forge refine show 3`; if the questions are already answered, `forge refine accept 3 && forge plan 3` |
 | `has open questions (ready=false)` on approve | `forge plan answer 3`, then approve |
