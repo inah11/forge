@@ -55,6 +55,8 @@ class RefinerVerdictTest(MalformedOutputCase):
         self.assertEqual(r["verdict"], "NOT_READY")
         self.assertEqual([q["n"] for q in r["questions"]], [2])   # its questions are kept
         self.assertIn("no READY/NOT_READY verdict", out)
+        self.assertIn("kept as _verdict_was", out)
+        self.assertNotIn("kept under _ignored", out)   # nothing was ignored: the note must not send you looking for _ignored
 
     def test_a_verdict_that_is_neither_ready_nor_not_ready_counts_as_not_ready(self):
         for verdict in ("MAYBE", "ready", None, 3, ["READY"], {"v": "READY"}):
@@ -154,6 +156,15 @@ class PlannerQuestionsTest(MalformedOutputCase):
         out, stopped = self.run_cmd(self.forge.cmd_plan, ["approve", "7", "--force"])
         self.assertIsNone(stopped, out)
         self.assertEqual(self.forge.read_plan(self.c, "7").get("_status"), "approved")
+
+    def test_approve_names_every_gate_force_would_pass(self):
+        """One --force passes the ignored-questions stop and the not-ready stop: refusing, forge names both, not only the first."""
+        self.store("Which database?", [{"id": "a", "goal": "g", "steps": [], "complexity": "low"}])
+        p = self.tmp / "plans" / "7" / "plan.json"; plan = json.loads(p.read_text()); plan["ready"] = False; p.write_text(json.dumps(plan))
+        out, stopped = self.run_cmd(self.forge.cmd_plan, ["approve", "7"])
+        self.assertIsNotNone(stopped, out)
+        self.assertIn("the planner's questions were not a list", out)
+        self.assertIn("not ready", out)
 
     def test_the_planner_replying_without_json_stops_with_a_message(self):
         with self.model_says("sorry, I cannot do that"), mock.patch.object(self.forge, "ledger_record", mock.Mock()):
