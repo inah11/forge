@@ -1406,9 +1406,10 @@ def plan_ignored_note(plan):
 def ignored_note(key, r):
     n = len(r.get("_ignored") or []) - (1 if r.get("_questions_not_a_list") else 0)
     what = ([f"ignored {n} malformed question(s)"] if n > 0 else []) + \
-           (["ignored the refiner's questions: the questions were not a list"] if r.get("_questions_not_a_list") else []) + \
-           (["the refiner gave no READY/NOT_READY verdict; treated as NOT_READY"] if "_verdict_was" in r else [])
-    return "; ".join(what) + f" (kept under _ignored in refine.json; the refiner's raw output is in logs/refine-{key}.log)" if what else ""
+           (["ignored the refiner's questions: the questions were not a list"] if r.get("_questions_not_a_list") else [])
+    notes = (["; ".join(what) + " (kept under _ignored in refine.json)"] if what else []) + \
+            (["the refiner gave no READY/NOT_READY verdict; treated as NOT_READY (what it said is kept as _verdict_was)"] if "_verdict_was" in r else [])
+    return "; ".join(notes) + f"; the refiner's raw output is in logs/refine-{key}.log" if notes else ""
 
 def load_refine(c, key):
     p = refine_path(c, key, "refine.json")
@@ -1589,10 +1590,7 @@ def cmd_refine(args):
     (LOGS / f"refine-{key}.log").write_text(res.stdout + "\n--- stderr ---\n" + res.stderr)
     if res.returncode != 0: die(f"refiner failed, see logs/refine-{key}.log")
     ledger_record("refiner", model, key, res.stdout)
-    try:
-        out = json.loads(res.stdout)
-        r = extract_json(out["result"]) if isinstance(out, dict) and isinstance(out.get("result"), str) else None
-    except ValueError: r = None
+    r = reply_json(res.stdout)
     if not isinstance(r, dict): die(f"the refiner's reply holds no JSON object; see logs/refine-{key}.log")
     clean_questions(r, fresh=True)
     prev = load_refine(c, key) or {}
@@ -2230,7 +2228,8 @@ def cmd_plan(args):
         key = args[1]; plan = read_plan(c, key)
         if plan.get("_status") == "approved": die(f"{key} already approved")
         if plan_ignored_note(plan) and "--force" not in args:   # a lost question may be the one that matters
-            die(f"{key}'s plan has planner output forge ignored: {plan_ignored_note(plan)}. Read it, then forge plan revise {key} \"feedback\" to have it asked again, or forge plan approve {key} --force to go on without it")
+            die(f"{key}'s plan has planner output forge ignored: {plan_ignored_note(plan)}. Read it, then forge plan revise {key} \"feedback\" to have it asked again, or forge plan approve {key} --force to go on without it"
+                + ("; --force also passes the other stop: the planner says the plan is not ready (open questions)" if not plan.get("ready", True) else ""))
         names = list(repos(c)); warn = []
         for st in plan.get("subtasks", []):
             if st.get("repo") and st["repo"] not in names: die(f"subtask {squeezed(st['id'])} names repo '{squeezed(st['repo'])}', which forge.json does not map ({', '.join(names)})")
