@@ -56,6 +56,15 @@ class GateMktempTest(SandboxCase):
         self.assertTrue(own_folder.startswith(pwd + "/"), lines)
         self.assertTrue(directory.startswith(pwd + "/dir."), lines)
 
+    def test_another_mktemp_on_path_gets_the_call_as_written(self):
+        # GNU's mktemp (Homebrew's gnubin, Nix) uses TMPDIR itself and knows options Apple's does not (--suffix)
+        status, lines = self.run_script(
+            'mkdir gnu; printf \'#!/bin/sh\\necho "gnu:$*"\\n\' > gnu/mktemp; chmod +x gnu/mktemp\n'
+            'w=$(dirname "$(command -v mktemp)"); PATH="$w:$PWD/gnu:$w:$PATH"\n'
+            'mktemp; mktemp --suffix=.json; mktemp -t foo.XXXXXX; mktemp -d\n')
+        self.assertEqual(status, "green", lines)
+        self.assertEqual(lines, ["gnu:", "gnu:--suffix=.json", "gnu:-t foo.XXXXXX", "gnu:-d"])
+
     def test_without_a_tmpdir_a_call_runs_as_written(self):
         status, text = self.gate("env TMPDIR= mktemp")[:2]
         self.assertNotEqual(status, "green")

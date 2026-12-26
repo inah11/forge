@@ -570,9 +570,15 @@ def _forge_file(name, data, mode=None):
 # Apple's mktemp builds the path of a plain call, and of -t, from the per-user temporary folder and ignores TMPDIR; the sandbox does
 # not open that folder, so such a call fails with "Operation not permitted" (issue 40). This one comes first on PATH inside the sandbox
 # and points those calls at the run's own TMPDIR; a call that names a template runs as written, and a -p of the script's own comes after ours, so it wins.
+# It runs the next mktemp on PATH; one that is not Apple's (GNU's uses TMPDIR itself) gets the call unchanged.
 MKTEMP_WRAPPER = b"""#!/bin/sh
 real=/usr/bin/mktemp
-[ -n "$TMPDIR" ] || exec $real "$@"
+rest=$PATH:
+while [ -n "$rest" ]; do
+    d=${rest%%:*}; rest=${rest#*:}
+    if [ -f "${d:-.}/mktemp" ] && [ -x "${d:-.}/mktemp" ] && ! [ "${d:-.}/mktemp" -ef "$0" ]; then real=${d:-.}/mktemp; break; fi
+done
+if [ -z "$TMPDIR" ] || ! [ "$real" -ef /usr/bin/mktemp ]; then exec "$real" "$@"; fi
 plain() {
     for a in "$@"; do shift; case "$a" in --?*) ;; *) set -- "$@" "$a";; esac; done
     OPTIND=1
@@ -580,8 +586,8 @@ plain() {
     shift $((OPTIND - 1))
     [ $# -eq 0 ]
 }
-if plain "$@"; then exec $real -p "$TMPDIR" "$@"; fi
-exec $real "$@"
+if plain "$@"; then exec "$real" -p "$TMPDIR" "$@"; fi
+exec "$real" "$@"
 """
 
 def sandbox_bin():
