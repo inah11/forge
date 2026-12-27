@@ -2377,7 +2377,7 @@ def read_from_checkout(c, spec, dspec, dst):
     """The path of the other repo's checkout when a worker of this task reads a merged dependency from it (issue 53): the dependency is
     approved and merged, has forge commits, and lives in another repo than the task. Else None: a same-repo dependency is in the worktree,
     which starts from the fetched origin."""
-    if dst.get("state") != "approved" or not dst.get("merged") or dspec.get("owner"): return None
+    if dst.get("state") != "approved" or not dst.get("merged") or (dspec.get("owner") and not dst.get("pr_url")): return None
     mine, theirs = repo_for(c, spec)[1], repo_for(c, dspec)[1]
     return None if Path(mine).resolve() == Path(theirs).resolve() else theirs
 
@@ -2390,6 +2390,11 @@ def checkout_holds(c, rpath, pin):
     if not Path(rpath).is_dir(): return False
     return sh(["git", "merge-base", "--is-ancestor", pin or base_ref(c, rpath), "HEAD"], cwd=rpath, check=False).returncode == 0
 
+def counts_as_merged(spec, st):
+    """An approved task is in the base branch when merged is recorded, or when it is an owner step with no PR named: it has no forge
+    commit to wait for. An owner step whose own PR was named (forge approve <id> --pr-url, issue 55) waits for that PR like any other."""
+    return bool(st.get("merged") or (spec.get("owner") and not st.get("pr_url")))
+
 def waiting_on(tid, tasks=None, c=None):
     """[(task, why)] this task still waits for; why is "not approved", "not merged" or "not pulled". A dependency is the task plan
     approve made for that name in the same ticket. It is met when its work is in the branch workers start from: approved and merged, an
@@ -2401,7 +2406,7 @@ def waiting_on(tid, tasks=None, c=None):
     out = []
     for dep in dependencies(tid, spec, tasks):
         dspec, dst = tasks[dep]; state = dst.get("state")
-        if state == "withdrawn" or (state == "approved" and (dst.get("merged") or dspec.get("owner"))):
+        if state == "withdrawn" or (state == "approved" and counts_as_merged(dspec, dst)):
             rpath = read_from_checkout(c or cfg(), spec, dspec, dst)
             if rpath and not checkout_holds(c or cfg(), rpath, (st.get("pull_for") or {}).get(dep)): out.append((dep, "not pulled"))
             continue
@@ -3868,7 +3873,7 @@ def dashboard_data(c, detail=None):
                       "model": str(st.get("model") or "-"), "rounds": int(st.get("rounds") or 0), "red": int(st.get("red_rounds") or 0),
                       "risk": risk if risk in ("low", "medium", "high") else "-", "goal": str(spec.get("goal") or ""), "reason": why if s == "failed" else stuck, "fetch_failed": bool(stuck),
                       "failure": f"worker: {kind}, see reason" if kind else "env: see reason", "since": clock(st.get("started")) if s == "running" else "",
-                      "after": waiting_on(tid, states, c) if s == "queued" else [], "merged": bool(st.get("merged") or (s == "approved" and spec.get("owner"))), "pr": str(st.get("pr_url") or ""),
+                      "after": waiting_on(tid, states, c) if s == "queued" else [], "merged": bool(s == "approved" and counts_as_merged(spec, st)), "pr": str(st.get("pr_url") or ""),
                       "owner_run": bool(spec.get("owner_run")), "verdict": verdict, "not_reviewed": "" if (d / "gate.log").exists() else "tests never ran",
                       "findings": [f"{f.get('issue')} ({f.get('severity')}, {f.get('file')}:{f.get('line')})" if isinstance(f, dict) else str(f) for f in found],
                       "review": str(rv.get("summary_for_human") or ""), "history": hist, "no_summary": "" if (d / "worker.log").exists() else "the worker never started",
@@ -3985,6 +3990,16 @@ def cmd_approve(args):
         if st.get("pr_url") and (pr := pr_state(c, st["pr_url"])) not in ("MERGED", "CLOSED"):
             die(f"{tid}: " + (f"its PR is still open, merge it first: {st['pr_url']}" if pr == "OPEN" else f"GitHub did not say whether {st['pr_url']} is merged; try again"))
         set_state(tid, "approved", merged=True); print(f"{tid} marked merged"); return
+    if "--pr-url" in args:   # an owner step whose code is in your own PR: its dependents wait for that PR (issue 55)
+        i = args.index("--pr-url"); url = args[i + 1] if i + 1 < len(args) else ""
+        if {"--pr", "--merge", "--merged"} & set(args): die("--pr-url names an owner step's own PR: not with --pr, --merge or --merged")
+        if st["state"] != "owner": die(f"{tid} is {st['state']}: --pr-url is only for an owner step that is not done yet (forge approve {tid} --pr-url https://github.com/OWNER/REPO/pull/N)")
+        if not re.fullmatch(r"https://[\w.-]+/[\w.-]+/[\w.-]+/pull/[0-9]{1,9}", url, re.A): die(f"--pr-url wants a pull request link like https://github.com/OWNER/REPO/pull/N, not {url[:80]!r}")
+        said = pr_state(c, url)
+        if said not in ("OPEN", "MERGED"):
+            die(f"{tid}: " + ("GitHub did not say what state " + url + " is in; nothing recorded, try again" if not said else f"{url} is {said.lower()}, not merged: its code is not in {c['base_branch']}; nothing recorded"))
+        round_log(tid, round=0, outcome="owner_done"); set_state(tid, "approved", committed=now(), pr_url=url, merged=said == "MERGED")
+        print(f"{tid} marked done by owner; its own PR {url} is " + ("merged: tasks that depend on it start" if said == "MERGED" else "open: tasks that depend on it wait until it is merged")); return
     if st["state"] == "owner":
         round_log(tid, round=0, outcome="owner_done"); set_state(tid, "approved", committed=now())
         print(f"{tid} marked done by owner (no forge commit; your own PR carries it)"); return
