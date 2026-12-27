@@ -384,6 +384,90 @@ class FailedFetchTest(DependencyCase):
         self.assertFalse(any(st.get("fetch_error") for st in state()))
 
 
+class OwnerStepPrTest(DependencyCase):
+    """An owner step has no forge commit, so its code can sit in the owner's own PR (issue 55). `forge approve <id> --pr-url URL` names it,
+    and the tasks that depend on the step then wait for that PR as they do for forge's own."""
+    def approve(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try: self.forge.cmd_approve(list(args))
+            except SystemExit as e: return out.getvalue() + str(e), True
+        return out.getvalue(), False
+
+    def pair(self):
+        self.task("7", "device", "owner", owner=True)
+        self.task("7", "web", "queued", ["device"])
+
+    def state(self, tid="7--device"):
+        return self.forge.load(tid, "state.json")
+
+    def test_a_dependent_waits_for_the_owners_pr_until_it_is_merged(self):
+        self.pair()
+        out, refused = self.approve("7--device", "--pr-url", PR)
+        self.assertFalse(refused, out)
+        self.assertEqual((self.state()["state"], self.state().get("pr_url"), self.state().get("merged")), ("approved", PR, False))
+        self.tick()
+        self.assertEqual(self.started, [])
+        status = self.status()
+        self.assertIn("PR not merged", status); self.assertIn(PR, status)
+        self.pr_state = "MERGED"
+        self.tick()
+        self.assertEqual(self.started, ["7--web"]); self.assertTrue(self.merged_flag("7--device"))
+
+    def test_without_a_pr_the_dependent_starts_at_once_as_before(self):
+        self.pair()
+        out, refused = self.approve("7--device")
+        self.assertFalse(refused, out)
+        self.assertNotIn("pr_url", self.state())
+        self.tick()
+        self.assertEqual(self.started, ["7--web"])
+
+    def test_a_pr_that_is_already_merged_releases_it_at_once(self):
+        self.pair(); self.pr_state = "MERGED"
+        out, refused = self.approve("7--device", "--pr-url", PR)
+        self.assertFalse(refused, out)
+        self.assertTrue(self.merged_flag("7--device"))
+        self.tick()
+        self.assertEqual(self.started, ["7--web"])
+
+    def test_what_is_not_a_pr_link_is_refused_and_never_reaches_gh(self):
+        for bad in ("https://x/a;rm -rf ~/pull/1", "file:///etc/passwd", "https://github.com/you/app/issues/9", "http://github.com/you/app/pull/9",
+                    PR + " --force", "$(touch pwned)", "", "-R"):
+            with self.subTest(bad):
+                self.pair(); out, refused = self.approve("7--device", "--pr-url", bad)
+                self.assertTrue(refused, out); self.assertIn("pull/", out)
+                self.assertEqual(self.state()["state"], "owner"); self.assertNotIn("pr_url", self.state())
+        self.assertEqual(self.pr_views, [])
+
+    def test_a_missing_value_and_mixed_options_are_refused(self):
+        self.pair()
+        for args in (["7--device", "--pr-url"], ["7--device", "--pr-url", PR, "--merge"], ["7--device", "--pr-url", PR, "--pr"], ["7--device", "--pr-url", PR, "--merged"]):
+            with self.subTest(args):
+                out, refused = self.approve(*args)
+                self.assertTrue(refused, out); self.assertEqual(self.state()["state"], "owner")
+
+    def test_a_step_that_is_not_waiting_for_you_is_refused(self):
+        self.task("7", "api", "approved"); self.task("7", "gone", "withdrawn"); self.task("7", "fail", "failed")
+        for tid in ("7--api", "7--gone", "7--fail"):
+            with self.subTest(tid):
+                out, refused = self.approve(tid, "--pr-url", PR)
+                self.assertTrue(refused, out); self.assertIn("owner step", out); self.assertNotIn("pr_url", self.state(tid))
+
+    def test_a_github_that_does_not_answer_or_a_pr_closed_unmerged_is_refused(self):
+        self.pair()
+        for self.pr_state in ("", "CLOSED"):
+            with self.subTest(self.pr_state):
+                out, refused = self.approve("7--device", "--pr-url", PR)
+                self.assertTrue(refused, out); self.assertEqual(self.state()["state"], "owner"); self.assertNotIn("pr_url", self.state())
+
+    def test_the_dashboard_does_not_call_an_owner_step_with_an_open_pr_merged(self):
+        (self.tmp / "tickets").mkdir(exist_ok=True)
+        self.task("7", "device", "approved", owner=True, pr_url=PR, merged=False); self.task("7", "mic", "approved", owner=True)
+        rows = {t["id"]: t for t in self.forge.dashboard_data(self.c)["tasks"]}
+        self.assertFalse(rows["7--device"]["merged"])
+        self.assertTrue(rows["7--mic"]["merged"])   # no PR: done is done
+
+
 class CrossRepoDependencyTest(DependencyCase):
     """A worker reads the other mapped repos from your own checkout of them (issue 53). A dependency merged on GitHub is not in that checkout
     until you pull it, so the task waits for the pull and forge says which one. app holds the dependency, web the task that needs it."""
@@ -476,6 +560,13 @@ class CrossRepoDependencyTest(DependencyCase):
         self.sub("busy", "web", "running")
         self.assertIn(f"git -C {self.repo} pull", nxt())
         self.pull_app(); self.assertNotIn("pull", nxt())
+
+    def test_an_owner_steps_merged_pr_in_another_repo_needs_a_pull_too(self):
+        self.sub("device", "app", "approved", owner=True, pr_url=PR, merged=True); self.sub("ui", "web", "queued", ["device"])
+        self.merge_on_github()
+        out = self.tick()
+        self.assertEqual(self.started, [])
+        self.assertIn(f"git -C {self.repo} pull", out)
 
     def test_a_dependency_in_the_same_repo_needs_no_pull(self):
         self.sub("api", "app", "approved", merged=True); self.sub("ui", "app", "queued", ["api"])
