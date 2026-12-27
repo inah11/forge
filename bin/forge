@@ -27,7 +27,7 @@
   forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row; closed tickets collapsed unless --all
   forge tui                       full-screen dashboard of the tasks, what they wait for and what to do next; read-only, ? lists the keys
   forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the diff, summary and review in your editor
-  forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself)
+  forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself; --pr-url URL: an owner step's own PR)
   forge reject <id> "<reason>"    send back to the worker for rework
   forge clean <id>|--done         remove worktrees (and branches if not approved)
   forge owner run <id>            run an owner step's script, judge the JUnit evidence, record it, approve on green
@@ -3983,7 +3983,7 @@ def elapsed_review(st):
     return min(int((datetime.now(timezone.utc) - t0).total_seconds()), REVIEW_CAP_S)
 
 def cmd_approve(args):
-    if not args: die("usage: forge approve <id> [-m msg] [--pr | --merge] | forge approve <id> --merged")
+    if not args: die("usage: forge approve <id> [-m msg] [--pr | --merge] | forge approve <id> --merged | forge approve <owner step id> --pr-url URL")
     c = cfg(); tid = args[0]; st = load(tid, "state.json"); spec = load(tid, "spec.json")
     if "--merged" in args:   # work merged outside forge (another host, edited before merging) that check_merged cannot recognise
         if st["state"] != "approved": die(f"{tid} is {st['state']}: --merged is for a task you approved and have merged yourself")
@@ -4210,7 +4210,7 @@ Shows the next task waiting for you (or the one named): tech-lead verdict, risk,
 --refresh takes the diff again from the worktree as it is now (after your own edit, say) and shows it, so approve can commit it; the reviewer does not run again, and --refresh waits until it has finished.
 After m/p/c it offers the next waiting task. --open also opens the diff, summary and review in your editor, not the worktree folder (an editor may run tasks that sandboxed code wrote there); forge.json "review_open_folder": true opens it too. --no-prompt prints the commands and exits (for scripts).""",
   "approve": """forge approve <id> [-m msg] [--pr | --merge]
-Commits the worktree as you (identity from forge.json), only if it still holds what the saved diff showed (else: forge review <id> --refresh), with the ticket key in the subject. --pr pushes and opens a PR; --merge also squash-merges, deletes the branch and pulls main. For an owner step it just records done.
+Commits the worktree as you (identity from forge.json), only if it still holds what the saved diff showed (else: forge review <id> --refresh), with the ticket key in the subject. --pr pushes and opens a PR; --merge also squash-merges, deletes the branch and pulls main. For an owner step it just records done; with --pr-url URL it also records the PR that carries the step's code (a link like https://github.com/OWNER/REPO/pull/N, asked of GitHub once: open or merged, else refused), and the tasks that depend on the step then wait until that PR is merged, as for forge's own PRs. Without --pr-url they start at once.
 Forced-high risk (opus worker reviewed by sonnet) means read the diff yourself first.
 --merged marks an approved task as merged, for work you merged outside forge (a task waiting on it then starts; refused while its PR is open); forge notices a merged PR, or a branch whose changes are in origin's base branch, by itself.""",
   "reject": """forge reject <id> --tag defect|spec|style|env "reason" [--repo NAME]
