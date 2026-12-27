@@ -2,6 +2,7 @@
 A real local git origin; `gh` and the worker are faked."""
 import contextlib
 import io
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -381,6 +382,138 @@ class FailedFetchTest(DependencyCase):
             self.tick()
         self.assertEqual([st["state"] for st in state()], ["running", "running"])
         self.assertFalse(any(st.get("fetch_error") for st in state()))
+
+
+class CrossRepoDependencyTest(DependencyCase):
+    """A worker reads the other mapped repos from your own checkout of them (issue 53). A dependency merged on GitHub is not in that checkout
+    until you pull it, so the task waits for the pull and forge says which one. app holds the dependency, web the task that needs it."""
+    def setUp(self):
+        super().setUp()
+        self.web_origin, self.web = self.tmp / "web-origin.git", self.tmp / "web"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.web_origin), cwd=self.tmp)
+        self.git("clone", "-q", str(self.web_origin), str(self.web), cwd=self.tmp)
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self.git("config", k, v, cwd=self.web)
+        (self.web / "w.txt").write_text("start\n")
+        self.git("add", ".", cwd=self.web); self.git("commit", "-q", "-m", "start", cwd=self.web); self.git("push", "-q", "-u", "origin", "main", cwd=self.web)
+        self.c["repos"] = {"app": {"path": str(self.repo), "test_cmd": "true"}, "web": {"path": str(self.web), "test_cmd": "true"}}
+        # GitHub's side: a second clone of app's origin, where the merge happens
+        self.github = self.tmp / "github"
+        self.git("clone", "-q", str(self.origin), str(self.github), cwd=self.tmp)
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+            self.git("config", k, v, cwd=self.github)
+
+    def merge_on_github(self, name="api.txt"):
+        (self.github / name).write_text("api\n")
+        self.git("add", ".", cwd=self.github); self.git("commit", "-q", "-m", name, cwd=self.github); self.git("push", "-q", "origin", "main", cwd=self.github)
+        return self.git("rev-parse", "HEAD", cwd=self.github).strip()
+
+    def pull_app(self):
+        self.git("pull", "-q", "--ff-only", cwd=self.repo)
+
+    def sub(self, sub, repo, state, depends=(), owner=False, **extra):
+        tid = f"7--{sub}"
+        self.forge.save(tid, "spec.json", {"id": sub, "ticket": "7", "jira": "7", "goal": sub, "repo": repo, "owner": owner, "depends_on": list(depends)})
+        self.forge.set_state(tid, state, rounds=0, **extra)
+        return tid
+
+    def pair(self, **dep):
+        self.sub("api", "app", "approved", merged=True, **dep)
+        self.sub("ui", "web", "queued", ["api"])
+
+    def test_a_dependency_merged_but_not_pulled_holds_the_task_back_and_names_the_pull(self):
+        self.pair(); self.merge_on_github()
+        out = self.tick()
+        self.assertEqual(self.started, [])
+        self.assertIn(f"git -C {self.repo} pull", out)
+        self.assertIn("not pulled", self.status())
+
+    def test_it_starts_once_the_checkout_is_pulled(self):
+        self.pair(); self.merge_on_github()
+        self.tick(); self.assertEqual(self.started, [])
+        self.pull_app()
+        self.tick()
+        self.assertEqual(self.started, ["7--ui"])
+
+    def test_the_target_does_not_move_while_it_waits(self):
+        self.pair(); self.merge_on_github("one.txt")
+        self.tick(); self.assertEqual(self.started, [])
+        self.pull_app(); self.merge_on_github("two.txt")   # origin moves on; one pull is enough
+        self.tick()
+        self.assertEqual(self.started, ["7--ui"])
+
+    def test_an_origin_that_cannot_be_read_keeps_it_queued_and_says_why(self):
+        self.pair(); self.merge_on_github()
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        out = self.tick()
+        self.assertEqual(self.started, [])
+        self.assertIn("git fetch", out)
+        self.assertEqual(self.forge.load("7--ui", "state.json")["state"], "queued")
+        self.assertIn("git fetch", self.status())   # the row says why it is not starting
+
+    def test_a_checkout_that_git_cannot_read_keeps_it_waiting(self):
+        self.pair(); self.merge_on_github()
+        self.tick(); self.pull_app()
+        (self.repo / ".git").rename(self.repo / ".git-away")   # a folder that is no longer a repo: git cannot say, which is not "pulled"
+        out = self.tick()
+        self.assertEqual(self.started, [])
+        self.assertIn(f"git -C {self.repo} pull", out)
+
+    def test_a_checkout_folder_that_is_gone_keeps_it_waiting_and_says_so(self):
+        self.pair(); self.merge_on_github()
+        self.tick(); self.pull_app()
+        shutil.rmtree(self.repo)
+        self.assertIn(f"git -C {self.repo} pull", self.tick()); self.assertEqual(self.started, [])
+        self.forge.save("7--ui", "state.json", {**self.forge.load("7--ui", "state.json"), "pull_for": {}})   # never pinned: the fetch has no folder
+        out = self.tick()
+        self.assertEqual(self.started, [])
+        self.assertIn("is not a folder", out); self.assertIn("not pulled", self.status())
+
+    def test_the_next_step_names_the_pull_also_while_another_task_runs(self):
+        self.pair(); self.merge_on_github(); self.tick()
+        nxt = lambda: self.forge.next_step(self.c, list(self.forge.all_tasks()))
+        self.assertIn(f"git -C {self.repo} pull", nxt()); self.assertIn("1 queued task(s) wait for your checkout", nxt())
+        self.sub("busy", "web", "running")
+        self.assertIn(f"git -C {self.repo} pull", nxt())
+        self.pull_app(); self.assertNotIn("pull", nxt())
+
+    def test_a_dependency_in_the_same_repo_needs_no_pull(self):
+        self.sub("api", "app", "approved", merged=True); self.sub("ui", "app", "queued", ["api"])
+        self.merge_on_github()
+        self.tick()
+        self.assertEqual(self.started, ["7--ui"])   # its worktree starts from the fetched origin
+
+    def test_an_owner_step_and_a_withdrawn_task_in_another_repo_need_no_pull(self):
+        self.sub("device", "app", "approved", owner=True); self.sub("old", "app", "withdrawn")
+        self.sub("ui", "web", "queued", ["device", "old"])
+        self.merge_on_github()
+        self.tick()
+        self.assertEqual(self.started, ["7--ui"])
+
+    def test_a_repo_with_no_origin_starts_when_its_own_branch_holds_the_work(self):
+        self.pair()
+        self.git("remote", "remove", "origin")
+        self.tick()
+        self.assertEqual(self.started, ["7--ui"])
+
+    def test_the_worker_is_not_told_the_other_repos_are_current_without_a_check(self):
+        self.pair()
+        f, seen = self.forge, []
+
+        class Proc:
+            pid = 1
+            class stdin:
+                write = staticmethod(seen.append); close = staticmethod(lambda: None)
+        real_popen = subprocess.Popen
+        popen = lambda cmd, *a, **k: Proc() if cmd == ["true"] else real_popen(cmd, *a, **k)
+        with mock.patch.object(f, "start_worker", self.real_start), mock.patch.object(f, "claude_cmd", lambda *a, **k: ["true"]), \
+                mock.patch.object(subprocess, "Popen", popen):
+            self.tick()
+        prompt = "".join(seen)
+        self.assertIn("OTHER REPOS, READ-ONLY", prompt)
+        self.assertNotIn("state on main is current", prompt)
+        self.assertIn("they are your checkouts; any dependency of this task that lives in one of them is in it (forge checked)", prompt)
+        self.assertNotIn("the work this task depends on is in them", prompt)   # not said of every task: a dependency may be in its own repo, or none
 
 
 class CloseTestsEveryRepoTest(DependencyCase):

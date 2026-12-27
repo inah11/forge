@@ -49,7 +49,7 @@ forge approve 3--app-room-database --merge
 ```
 Commits as you, pushes, opens the PR, squash-merges, deletes the branch, pulls main.
 
-A task that depends on another starts only when that one is **merged** (`forge status` notes `after api (PR not merged)`). The loop checks the PR itself. If you merged some other way and forge does not notice: `forge approve <id> --merged`.
+A task that depends on another starts only when that one is **merged** (`forge status` notes `after api (PR not merged)`). The loop checks the PR itself. If you merged some other way and forge does not notice: `forge approve <id> --merged`. A dependency in **another repo** must also be in your checkout of that repo, which the worker reads: until it is, the row says `after api (not pulled)` and `forge status` and the loop print the `git -C <path> pull --ff-only origin main` to run.
 
 Approve commits only what the saved diff showed. If the worktree changed since (your own edit too), it refuses: `forge review <id> --refresh` shows the diff as it is now, then approve. The tech lead does not look again.
 
