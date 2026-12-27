@@ -13,6 +13,9 @@ Output ONLY a JSON object, no prose:
     "conventions": ["test framework and layout, naming, error handling, logging — as observed, with a file reference each"],
     "test_cmd_single": "command to run ONE test file/case, derived from the repo (e.g. pytest path::name -q, ./gradlew test --tests Class)"
   },
+  "decisions": {
+    "short-name": "a rule EVERY subtask of this ticket follows and no single subtask owns: the answers to the questions, exact error texts, names, formats. Put plan-wide rules here and nowhere else at the top level: forge passes on only title, ready, questions, context, decisions and subtasks. Leave the object empty when there are none."
+  },
   "subtasks": [
     {
       "id": "kebab-case-id",
