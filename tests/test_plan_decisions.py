@@ -49,6 +49,26 @@ class DecisionsReachTheWorkerTest(DecisionsCase):
         self.assertIsNone(stopped, out)
         self.assertEqual(self.spec("fix").get("decisions"), {"tag_validation": RULE})
 
+    def extend(self, reply):
+        with mock.patch.object(self.forge, "run_planner", lambda *a, **k: {"subtasks": [{**SUB, "id": "fix"}], **reply}):
+            return self.run_cmd(self.forge.cmd_plan, ["extend", "7", "the tag error text is wrong"])
+
+    def test_extend_names_new_or_changed_decisions_it_does_not_pass_on_and_keeps_the_approved_ones(self):
+        self.store(decisions={"tag_validation": RULE, "names": "snake_case"}, _status="approved")
+        out, stopped = self.extend({"decisions": {"tag_validation": "a bad tag is ValueError('invalid tag')", "names": "snake_case",
+                                                  "logging": "log every rejected tag"}, "rules": "x"})
+        self.assertIsNone(stopped, out)
+        self.assertEqual(self.spec("fix").get("decisions"), {"tag_validation": RULE, "names": "snake_case"})   # extend has no approve step
+        line = next((l for l in out.splitlines() if "decisions" in l and "not passed to workers" in l), "")
+        self.assertIn("tag_validation", line); self.assertIn("logging", line); self.assertNotIn("names", line)
+        self.assertIn("not passed to workers: rules", out)
+
+    def test_extend_says_nothing_when_the_planner_repeats_the_approved_decisions(self):
+        self.store(decisions={"tag_validation": RULE}, _status="approved")
+        out, stopped = self.extend({"decisions": {"tag_validation": RULE}, "context": {}, "title": "t"})
+        self.assertIsNone(stopped, out)
+        self.assertNotIn("not passed to workers", out)
+
     def test_the_plan_page_you_read_before_approving_shows_them(self):
         self.store(decisions={"tag_validation": RULE})
         self.forge.write_plan(self.c, "7", self.forge.read_plan(self.c, "7"), self.tmp / "tickets" / "7.md")
@@ -108,6 +128,13 @@ class KeysForgeDoesNotPassOnTest(DecisionsCase):
         self.assertIsNone(stopped, out)
         line = next((l for l in out.splitlines() if "not passed to workers" in l), "")
         self.assertIn("and 3 more", line); self.assertLess(len(line), 400)
+
+    def test_no_decisions_at_all_is_not_named(self):
+        self.store(decisions=None)
+        out, stopped = self.approve()
+        self.assertIsNone(stopped, out)
+        self.assertNotIn("not passed to workers", out + self.plan_md())
+        self.assertNotIn("decisions", self.spec())
 
     def test_the_keys_forge_reads_and_its_own_are_never_named(self):
         self.store(context={"key_files": []}, ready=True, decisions={"a": "b"})

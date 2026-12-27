@@ -1445,11 +1445,15 @@ def plan_decisions(plan):
     return d if isinstance(d, dict) and d else None
 
 def plan_unpassed(plan):
-    """A note naming what the planner returned that no worker will see: a top-level key forge does not pass on, or a decisions that is
-    not an object. Names are cut and few: they are the planner's own words."""
-    names = [k for k, v in plan.items() if (not k.startswith("_") and k not in PLAN_KEYS) or (k == "decisions" and not isinstance(v, dict))]
+    """What the planner returned that no worker will see, named: a top-level key forge does not pass on, or a decisions that is
+    neither an object nor null. Names are cut and few: they are the planner's own words."""
+    return few_names([k for k, v in plan.items() if (not k.startswith("_") and k not in PLAN_KEYS)
+                      or (k == "decisions" and v is not None and not isinstance(v, dict))])
+
+def few_names(names):
+    """Names the planner chose, cut and few, joined for one line; empty when there are none."""
     shown = [squeezed(k)[:40] for k in names[:5]]
-    return f"not passed to workers: {', '.join(shown)}" + (f", and {len(names) - 5} more" if len(names) > 5 else "") if names else ""
+    return ", ".join(shown) + (f", and {len(names) - 5} more" if len(names) > 5 else "") if names else ""
 
 def ignored_note(key, r):
     n = len(r.get("_ignored") or []) - (1 if r.get("_questions_not_a_list") else 0)
@@ -2152,7 +2156,7 @@ def cmd_init(_):
 def render_plan_md(key, plan):
     L = [f"# {key} — {plan.get('title','')}", "", f"ready: {plan.get('ready', True)}   status: {plan.get('_status','draft')}", ""]
     if plan_ignored_note(plan): L += [plan_ignored_note(plan), ""]
-    if plan_unpassed(plan): L += [plan_unpassed(plan), ""]
+    if plan_unpassed(plan): L += [f"not passed to workers: {plan_unpassed(plan)}", ""]
     if plan.get("questions"):
         L += ["## Questions for the human (answer with: forge plan answer KEY N \"...\")"] + \
              [f"{q.get('n', '?')}. [{q.get('to', '?')}] {q.get('question')}" if isinstance(q, dict) else f"- {q}" for q in plan["questions"]] + [""]
@@ -2243,6 +2247,10 @@ def cmd_plan(args):
         have = {st["id"] for st in prev["subtasks"]}
         new = [st for st in plan.get("subtasks", []) if st["id"] not in have]
         if not new: die("planner returned no new subtasks")
+        if plan_unpassed(plan): print(f"not passed to workers: {plan_unpassed(plan)} (in the extension)")
+        kept = plan_decisions(prev) or {}   # approved; extend has no approve step, so the planner's new rules are named, never passed on
+        changed = few_names([k for k, v in (plan_decisions(plan) or {}).items() if kept.get(k) != v])
+        if changed: print(f"not passed to workers: the extension's new or changed decisions: {changed} (the new tasks keep the approved ones)")
         prev["subtasks"] += new; prev.setdefault("_extensions", []).append({"t": now(), "defect": defect, "added": [st["id"] for st in new]})
         write_plan(c, key, prev, Path(prev["_ticket"]))
         ids = []
@@ -2282,7 +2290,7 @@ def cmd_plan(args):
         if plan_ignored_note(plan) and "--force" not in args:   # a lost question may be the one that matters
             die(f"{key}'s plan has planner output forge ignored: {plan_ignored_note(plan)}. Read it, then forge plan revise {key} \"feedback\" to have it asked again, or forge plan approve {key} --force to go on without it"
                 + ("; --force also passes the other stop: the planner says the plan is not ready (open questions)" if not plan.get("ready", True) else ""))
-        if plan_unpassed(plan): print(f"{plan_unpassed(plan)} (plan-wide rules go in the top-level decisions object; forge plan revise {key} \"...\" asks again)")
+        if plan_unpassed(plan): print(f"not passed to workers: {plan_unpassed(plan)} (plan-wide rules go in the top-level decisions object; forge plan revise {key} \"...\" asks again)")
         names = list(repos(c)); warn = []
         for st in plan.get("subtasks", []):
             if st.get("repo") and st["repo"] not in names: die(f"subtask {squeezed(st['id'])} names repo '{squeezed(st['repo'])}', which forge.json does not map ({', '.join(names)})")
@@ -4199,7 +4207,7 @@ plan KEY       planner writes plans/KEY/plan.{json,md}; repo from the ticket's `
 answer KEY     tech lead drafts answers to the planner's questions, you confirm, planner revises
 answer KEY N "text"   answer planner question N yourself (no agents); then plan revise KEY
 revise KEY     re-plan with your feedback in prose
-extend KEY     after a merge turned out defective: planner adds NEW subtasks only; --defect-in records which subtasks produced it (false-accept count)
+extend KEY     after a merge turned out defective: planner adds NEW subtasks only, with the approved `decisions` (new or changed ones it proposes are named, not passed on); --defect-in records which subtasks produced it (false-accept count)
 approve KEY    stops while the planner's questions were ignored as malformed (revise the plan, or --force); turns subtasks into tasks, each with the plan's `decisions` (rules for every subtask; shown in plan.md) next to `context`, and names top-level plan keys it does not pass on (`not passed to workers`); owner subtasks get state owner; the loop may now start workers. CHECK THE REPO COLUMN in forge status first.
 withdraw KEY   undo approve: stops any running worker, removes worktrees and the tasks; plan is a draft again
 Nothing runs until approve.""",
