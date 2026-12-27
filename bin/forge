@@ -2573,7 +2573,7 @@ def start_worker(c, tid, spec, st):
     others = [(n, pth) for n, pth in repos(c).items() if n != rname]
     xflags = [f for n, pth in others for f in ("--add-dir", pth)]
     cmd = claude_cmd(c, PROMPTS / "worker.md", WORKER_SETTINGS, allowed_for_worker(c), c["worker_max_turns"], model, list(extra) + xflags, cwd=str(wt))
-    xnote = ("\n\nOTHER REPOS, READ-ONLY (Read/Grep only; never run commands against them, never edit them; they are your checkouts, and the work this task depends on is in them (forge checked)): " + "; ".join(f"{n} = {pth}" for n, pth in others)) if others else ""
+    xnote = ("\n\nOTHER REPOS, READ-ONLY (Read/Grep only; never run commands against them, never edit them; they are your checkouts; any dependency of this task that lives in one of them is in it (forge checked)): " + "; ".join(f"{n} = {pth}" for n, pth in others)) if others else ""
     prompt = worker_prompt(spec, feedback) + f"\n\nTest command: {test_cmd}" + (f"\nLint command: {lint_cmd}" if lint_cmd else "") + xnote
     log = open(task_dir(tid) / "worker.log", "a")
     log.write(f"\n===== start {now()} round={st.get('rounds', 0)} =====\n"); log.flush()

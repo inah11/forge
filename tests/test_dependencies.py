@@ -512,7 +512,8 @@ class CrossRepoDependencyTest(DependencyCase):
         prompt = "".join(seen)
         self.assertIn("OTHER REPOS, READ-ONLY", prompt)
         self.assertNotIn("state on main is current", prompt)
-        self.assertIn("the work this task depends on is in them (forge checked)", prompt)
+        self.assertIn("they are your checkouts; any dependency of this task that lives in one of them is in it (forge checked)", prompt)
+        self.assertNotIn("the work this task depends on is in them", prompt)   # not said of every task: a dependency may be in its own repo, or none
 
 
 class CloseTestsEveryRepoTest(DependencyCase):
