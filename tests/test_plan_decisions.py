@@ -84,6 +84,13 @@ class DecisionsReachTheReviewerTest(review.ReviewCase):
         self.assertTrue(seen and RULE in seen[-1], seen)
 
 
+class PlannerPromptTest(DecisionsCase):
+    def test_the_planner_is_told_every_key_forge_passes_on(self):
+        prompt = (self.forge.PROMPTS / "planner.md").read_text()
+        for key in self.forge.PLAN_KEYS: self.assertIn(f'"{key}"', prompt, key)
+        self.assertIn("plan-wide rules", prompt)
+
+
 class KeysForgeDoesNotPassOnTest(DecisionsCase):
     def test_other_top_level_keys_and_a_decisions_that_is_not_a_dict_are_named_and_approve_goes_on(self):
         self.store(rules={"x": "y"}, decisions=["a list is not a dict"])
