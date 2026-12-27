@@ -88,6 +88,7 @@ Phone attached and authorised, server answering, `adb reverse` in place. Each fa
 | `still NOT_READY after 3 round(s)` | `forge refine show 3`; if the questions are already answered, `forge refine accept 3 && forge plan 3` |
 | `has open questions (ready=false)` on approve | `forge plan answer 3`, then approve |
 | `PLANNER HAS N QUESTION(S)` | `forge plan answer 3` |
+| `not passed to workers: …` (in plan.md, at `plan approve`) | the planner put something in a top-level key forge does not hand to workers (only `context` and `decisions` reach them), or `decisions` was not an object; `forge plan revise 3 "put it in decisions"`. Rules for every subtask are under `## Decisions` in plan.md: read them before approving |
 | plan approved against the wrong repo | stop the loop, `forge plan withdraw 3`, `forge ticket 3`, `forge plan 3 --repo android` |
 | a defect found after merge (owner live test) | `forge plan extend 3 "what broke" --defect-in sub1,sub2`; the loop picks up the new subtasks |
 
