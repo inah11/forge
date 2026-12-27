@@ -2366,22 +2366,62 @@ def fetch_base(c, rpath):
     b = c["base_branch"]
     return sh(["git", "fetch", "--quiet", "origin", f"+refs/heads/{b}:refs/remotes/origin/{b}"], cwd=rpath, check=False, env=git_env(c))
 
-def waiting_on(tid, tasks=None):
-    """[(task, why)] this task still waits for; why is "not approved" or "not merged". A dependency is the task plan approve made
-    for that name in the same ticket. It is met when its work is in the branch workers start from: approved and merged, an owner step
-    done (it has no forge commit), or withdrawn. A task whose worktree exists has started and waits for nothing."""
+def dependencies(tid, spec, tasks):
+    """The ids of the tasks this one depends on: the task plan approve made for each name in the same ticket."""
+    for d in spec.get("depends_on", []):
+        dep = f"{spec.get('ticket') or tid.split('--')[0]}--{d}"[:60]
+        if dep not in tasks: dep = d if d in tasks else None
+        if dep is not None: yield dep
+
+def read_from_checkout(c, spec, dspec, dst):
+    """The path of the other repo's checkout when a worker of this task reads a merged dependency from it (issue 53): the dependency is
+    approved and merged, has forge commits, and lives in another repo than the task. Else None: a same-repo dependency is in the worktree,
+    which starts from the fetched origin."""
+    if dst.get("state") != "approved" or not dst.get("merged") or dspec.get("owner"): return None
+    mine, theirs = repo_for(c, spec)[1], repo_for(c, dspec)[1]
+    return None if Path(mine).resolve() == Path(theirs).resolve() else theirs
+
+def pull_command(c, rpath):
+    return f"git -C {shlex.quote(str(rpath))} pull --ff-only origin {shlex.quote(c['base_branch'])}"
+
+def checkout_holds(c, rpath, pin):
+    """Whether your checkout of the repo has the merged work: the commit pinned for this task (else what origin's base branch was last
+    fetched as) is in the history of what is checked out. Any failure to tell is "no"."""
+    if not Path(rpath).is_dir(): return False
+    return sh(["git", "merge-base", "--is-ancestor", pin or base_ref(c, rpath), "HEAD"], cwd=rpath, check=False).returncode == 0
+
+def waiting_on(tid, tasks=None, c=None):
+    """[(task, why)] this task still waits for; why is "not approved", "not merged" or "not pulled". A dependency is the task plan
+    approve made for that name in the same ticket. It is met when its work is in the branch workers start from: approved and merged, an
+    owner step done (it has no forge commit), or withdrawn. One in another repo must also be in your checkout of that repo, which a
+    worker reads (issue 53): else "not pulled". A task whose worktree exists has started and waits for nothing."""
     tasks = tasks or {t: (s, st) for t, s, st in all_tasks()}
     spec, st = tasks[tid]
     if st.get("worktree") and Path(st["worktree"]).exists(): return []
     out = []
-    for d in spec.get("depends_on", []):
-        dep = f"{spec.get('ticket') or tid.split('--')[0]}--{d}"[:60]
-        if dep not in tasks: dep = d if d in tasks else None
-        if dep is None: continue
+    for dep in dependencies(tid, spec, tasks):
         dspec, dst = tasks[dep]; state = dst.get("state")
-        if state == "withdrawn" or (state == "approved" and (dst.get("merged") or dspec.get("owner"))): continue
+        if state == "withdrawn" or (state == "approved" and (dst.get("merged") or dspec.get("owner"))):
+            rpath = read_from_checkout(c or cfg(), spec, dspec, dst)
+            if rpath and not checkout_holds(c or cfg(), rpath, (st.get("pull_for") or {}).get(dep)): out.append((dep, "not pulled"))
+            continue
         out.append((dep, "not merged" if state == "approved" else "not approved"))
     return out
+
+def pin_checkouts(c, tid, spec, st, tasks):
+    """Fix, for a queued task, the commit each other-repo checkout must hold: origin's base branch, fetched now, the first time its
+    dependency is seen merged. Later pushes to origin do not move it, so one pull is enough. FetchFailed when origin cannot be read."""
+    for dep in dependencies(tid, spec, tasks):
+        dspec, dst = tasks[dep]; rpath = read_from_checkout(c, spec, dspec, dst)
+        if not rpath or dep in (st.get("pull_for") or {}): continue
+        if not Path(rpath).is_dir(): raise FetchFailed(f"{rpath} (the repo of {dep.split('--', 1)[-1]}) is not a folder")
+        fetched = fetch_base(c, rpath)
+        if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
+            raise FetchFailed(f"git fetch origin {c['base_branch']} failed: {' '.join(fetched.stderr.split())[-200:]} (in {rpath})")
+        sha = sh(["git", "rev-parse", base_ref(c, rpath)], cwd=rpath, check=False).stdout.strip()
+        if not sha: raise FetchFailed(f"cannot tell which commit {c['base_branch']} is at in {rpath}")
+        cur = load(tid, "state.json") or st; cur.setdefault("pull_for", {})[dep] = sha; cur["fetch_error"] = None; save(tid, "state.json", cur); st["pull_for"] = cur["pull_for"]; st["fetch_error"] = None
+        print(f"· {tid}: needs {dep.split('--', 1)[-1]}'s work, merged in {Path(rpath).name}, in your checkout ({sha[:8]})")
 
 class FetchFailed(RuntimeError):
     """origin could not be read: the task stays queued and the next tick tries again."""
@@ -2533,7 +2573,7 @@ def start_worker(c, tid, spec, st):
     others = [(n, pth) for n, pth in repos(c).items() if n != rname]
     xflags = [f for n, pth in others for f in ("--add-dir", pth)]
     cmd = claude_cmd(c, PROMPTS / "worker.md", WORKER_SETTINGS, allowed_for_worker(c), c["worker_max_turns"], model, list(extra) + xflags, cwd=str(wt))
-    xnote = ("\n\nOTHER REPOS, READ-ONLY (Read/Grep only; never run commands against them, never edit them; their state on main is current): " + "; ".join(f"{n} = {pth}" for n, pth in others)) if others else ""
+    xnote = ("\n\nOTHER REPOS, READ-ONLY (Read/Grep only; never run commands against them, never edit them; they are your checkouts, and the work this task depends on is in them (forge checked)): " + "; ".join(f"{n} = {pth}" for n, pth in others)) if others else ""
     prompt = worker_prompt(spec, feedback) + f"\n\nTest command: {test_cmd}" + (f"\nLint command: {lint_cmd}" if lint_cmd else "") + xnote
     log = open(task_dir(tid) / "worker.log", "a")
     log.write(f"\n===== start {now()} round={st.get('rounds', 0)} =====\n"); log.flush()
@@ -2710,16 +2750,22 @@ def tick(c):
     for tid, (spec, st) in tasks.items():
         if running >= c["max_workers"]: break
         if st["state"] != "queued": continue
-        for dep, why in waiting_on(tid, tasks):
+        for dep, why in waiting_on(tid, tasks, c):
             if why != "not merged" or dep in checked: continue
             checked.add(dep)
             try: check_merged(c, dep, tasks[dep][1])   # merged by hand on GitHub since the last tick?
             except Exception as e: print(f"! {dep}: cannot tell whether it is merged, so {tid} waits: {e}")
-        if not waiting_on(tid, tasks):
+        def retry_next_tick(e):
+            if st.get("fetch_error") != str(e): set_state(tid, "queued", fetch_error=str(e))
+            print(f"… {tid}: still queued, retried next tick: {e}")
+        try: pin_checkouts(c, tid, spec, st, tasks)
+        except FetchFailed as e: retry_next_tick(e); continue
+        waits = waiting_on(tid, tasks, c)
+        for dep, why in waits:
+            if why == "not pulled": print(f"… {tid} waits: pull {repo_for(c, tasks[dep][0])[0]}'s checkout first: {pull_command(c, repo_for(c, tasks[dep][0])[1])}")
+        if not waits:
             try: start_worker(c, tid, spec, st); running += 1
-            except FetchFailed as e:
-                if st.get("fetch_error") != str(e): set_state(tid, "queued", fetch_error=str(e))
-                print(f"… {tid}: still queued, retried next tick: {e}")
+            except FetchFailed as e: retry_next_tick(e)
             except Exception as e: set_state(tid, "failed", reason=str(e)); print(f"✗ {tid}: {e}")
 
 def cmd_run(_): tick(cfg())
@@ -3688,11 +3734,11 @@ def level(value):
     """A rating or complexity an agent wrote: shown only when it is one of the three words."""
     return value if value in ("low", "medium", "high") else "?"
 
-def status_note(tid, spec, st, tasks):
+def status_note(tid, spec, st, tasks, c):
     """One short phrase per row: what the row is waiting for, or what you do about it."""
     s = st["state"]
     if s == "queued":
-        unmet = [f"{d.split('--', 1)[-1]} ({'PR ' if tasks[d][1].get('pr_url') and why == 'not merged' else ''}{why})" for d, why in waiting_on(tid, tasks)]
+        unmet = [f"{d.split('--', 1)[-1]} ({'PR ' if tasks[d][1].get('pr_url') and why == 'not merged' else ''}{why})" for d, why in waiting_on(tid, tasks, c)]
         return "after " + ", ".join(unmet) if unmet else f"retrying: {squeezed(st['fetch_error'])[:70]}" if st.get("fetch_error") else "ready to start"
     if s == "running": return f"{st.get('model')} since {str(st.get('started',''))[11:16]}Z"
     if s == "needs_human": return "you: forge review --open"
@@ -3728,7 +3774,7 @@ def cmd_status(args):
             if st.get("state") == "withdrawn": wdn[k] = wdn.get(k, 0) + 1
             continue
         rv = load(tid, "review.json"); risk = str(rv.get("risk")) if isinstance(rv, dict) else ""   # an agent wrote it: any length or type
-        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {risk if risk in ('low', 'medium', 'high') else '-':6} {squeezed(spec['goal'])[:44]:44}  {status_note(tid, spec, st, tasks)}")
+        lines.append(f"{s:12} {tid:{W}} {(spec.get('repo') or '-')[:8]:8} {(spec.get('complexity') or 'med')[:3]}/{(st.get('model') or '-') + ('*' if spec.get('control') else ''):6} {f"r{st.get('rounds',0)}/red{st.get('red_rounds',0)}":10} {risk if risk in ('low', 'medium', 'high') else '-':6} {squeezed(spec['goal'])[:44]:44}  {status_note(tid, spec, st, tasks, c)}")
     print(f"{'state':12} {'task (ticket--subtask, plan order)':{W}} {'repo':8} {'cx/model':10} {'rework/red':10} {'risk':6} {'goal':44}  note")
     print("\n".join(map(one_line, lines)) or "(no tasks)")
     for k, n in sorted(hidden.items(), key=lambda x: (len(x[0]), x[0])): print(f"{'closed':12} {k:{W}} {n - wdn.get(k, 0)} subtask(s) approved and merged" + (f", {wdn[k]} withdrawn" if wdn.get(k) else "") + "; issue closed (--all shows them)")
@@ -3759,10 +3805,12 @@ def next_step(c, rows):
         st0 = next(st for t, _, st in rows if t == failed[0]); why = squeezed(st0.get("reason") or "")
         return f"{failed[0]} failed ({why[:70]}). " + failed_next(c, failed[0], st0)
     tasks = {t: (s, st) for t, s, st in rows}
-    waits = {t: waiting_on(t, tasks) for t in queued}
+    waits = {t: waiting_on(t, tasks, c) for t in queued}
     held = {(t, tasks[d][1]["pr_url"]) for t in queued for d, why in waits[t] if why == "not merged" and tasks[d][1].get("pr_url")}
     merge = f"merge {', '.join(sorted({pr for _, pr in held}))}; {len({t for t, _ in held})} queued task(s) wait for it (the loop notices on its next tick)"
-    if running: return f"{merge if held else 'nothing for you'}; {len(running)} running, {len(queued)} queued. Check back in a few minutes."
+    pulls = {(t, d) for t in queued for d, why in waits[t] if why == "not pulled"}
+    pull = f"pull {' and '.join(sorted({pull_command(c, repo_for(c, tasks[d][0])[1]) for _, d in pulls}))}; {len({t for t, _ in pulls})} queued task(s) wait for your checkout (the loop notices on its next tick)"
+    if running: return f"{merge if held else pull if pulls else 'nothing for you'}; {len(running)} running, {len(queued)} queued. Check back in a few minutes."
     step = next((o for o in owner if any(d == o for deps in waits.values() for d, _ in deps)), None)
     if step: return f"queued tasks wait on your owner step {step}: forge owner run {step}"
     if owner and not queued:
@@ -3773,6 +3821,7 @@ def next_step(c, rows):
         stuck = next((squeezed(tasks[t][1]["fetch_error"]) for t in ready if tasks[t][1].get("fetch_error")), None)
         if stuck: return f"{stuck}. The loop retries every tick; if it is not the network, fix the repo's origin."
         if held: return merge + (f"; {len(ready)} more ready to start" if ready else "")
+        if pulls: return pull + (f"; {len(ready)} more ready to start" if ready else "")
         if ready: return f"{len(ready)} queued and ready; the loop starts them on its next tick (every {c.get('loop_every', 120)}s). Still queued after 5 minutes means forge loop is not running: start it."
         return f"{len(queued)} queued, all blocked on a dependency that is not approved or not merged yet (see the note column; one merged by hand without a forge PR: forge approve <id> --merged)."
     tickets = {s.get("jira") for _, s, _ in rows if s.get("jira")}
@@ -3819,7 +3868,7 @@ def dashboard_data(c, detail=None):
                       "model": str(st.get("model") or "-"), "rounds": int(st.get("rounds") or 0), "red": int(st.get("red_rounds") or 0),
                       "risk": risk if risk in ("low", "medium", "high") else "-", "goal": str(spec.get("goal") or ""), "reason": why if s == "failed" else stuck, "fetch_failed": bool(stuck),
                       "failure": f"worker: {kind}, see reason" if kind else "env: see reason", "since": clock(st.get("started")) if s == "running" else "",
-                      "after": waiting_on(tid, states) if s == "queued" else [], "merged": bool(st.get("merged") or (s == "approved" and spec.get("owner"))), "pr": str(st.get("pr_url") or ""),
+                      "after": waiting_on(tid, states, c) if s == "queued" else [], "merged": bool(st.get("merged") or (s == "approved" and spec.get("owner"))), "pr": str(st.get("pr_url") or ""),
                       "owner_run": bool(spec.get("owner_run")), "verdict": verdict, "not_reviewed": "" if (d / "gate.log").exists() else "tests never ran",
                       "findings": [f"{f.get('issue')} ({f.get('severity')}, {f.get('file')}:{f.get('line')})" if isinstance(f, dict) else str(f) for f in found],
                       "review": str(rv.get("summary_for_human") or ""), "history": hist, "no_summary": "" if (d / "worker.log").exists() else "the worker never started",

@@ -107,6 +107,8 @@ def next_step(snap):
         dep = next(d for d, why in unmerged[0]["after"] if why == "not merged")
         on = next((t for t in tasks if t["id"] == dep), None); link = on["pr"] if on and PR_LINK.fullmatch(on["pr"]) else "<PR>"
         return step(f"gh pr view --web {link}", f"merge this PR; {plural(len(unmerged), 'queued task')} " + ("waits" if len(unmerged) == 1 else "wait"), t=on)
+    behind = [t for t in queued if any(why == "not pulled" for _, why in t["after"])]
+    if behind: return step("forge status", f"pull the checkout it names; {plural(len(behind), 'queued task')} " + ("waits" if len(behind) == 1 else "wait") + " for it", t=behind[0])
     if owner: return step(f"forge owner run {name(first)}" if first["owner_run"] else f"forge approve {name(first)}", all_wait or ("a step only you can do" if first["owner_run"] else "do its steps by hand first"), t=first)
     if not by_state(tasks, *ACTIVE) and any(t["fetch_failed"] for t in ready(tasks)): return step("forge status", "a fetch from origin is failing; the loop retries every tick")
     if snap["loop"] is False and (ready(tasks) or by_state(tasks, *ACTIVE)): return step(snap["loop_cmd"], f"the loop is stopped; {plural(len(by_state(tasks, 'queued', *ACTIVE)), 'task')} unfinished")
@@ -132,8 +134,8 @@ def note(t, snap, w, detail=False):
     elif not t["after"]: text = "ready to start"
     else:
         states = {x["id"]: x["state"] for x in snap["tasks"]}
-        names = [(d.split("--", 1)[-1] if safe_id(d) else "another task") + (" (PR not merged)" if why == "not merged" else "") for d, why in t["after"]]
-        text = "after " + ", ".join(names) + (" (waits on you)" if any(states.get(d) in YOURS for d, _ in t["after"]) else "")
+        names = [(d.split("--", 1)[-1] if safe_id(d) else "another task") + (" (PR not merged)" if why == "not merged" else " (not pulled)" if why == "not pulled" else "") for d, why in t["after"]]
+        text = "after " + ", ".join(names) + (" (waits on you)" if any(states.get(d) in YOURS or why == "not pulled" for d, why in t["after"]) else "")
     a = line((you, "Y"), (text, "F"))
     return line(("you:", "Y"), (" see next:", "F")) if you and width(a) > w else cut(a, w)
 
