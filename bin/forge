@@ -1437,6 +1437,20 @@ def plan_ignored_note(plan):
            (["ignored: the planner's questions were not a list"] if plan.get("_questions_not_a_list") else [])
     return "; ".join(what) + " (kept under _ignored_questions in plan.json)" if what else ""
 
+PLAN_KEYS = ("title", "ready", "questions", "context", "subtasks", "decisions")
+
+def plan_decisions(plan):
+    """The planner's plan-wide rules for every worker and reviewer of the ticket (issue 67): a non-empty object, else none."""
+    d = plan.get("decisions")
+    return d if isinstance(d, dict) and d else None
+
+def plan_unpassed(plan):
+    """A note naming what the planner returned that no worker will see: a top-level key forge does not pass on, or a decisions that is
+    not an object. Names are cut and few: they are the planner's own words."""
+    names = [k for k, v in plan.items() if (not k.startswith("_") and k not in PLAN_KEYS) or (k == "decisions" and not isinstance(v, dict))]
+    shown = [squeezed(k)[:40] for k in names[:5]]
+    return f"not passed to workers: {', '.join(shown)}" + (f", and {len(names) - 5} more" if len(names) > 5 else "") if names else ""
+
 def ignored_note(key, r):
     n = len(r.get("_ignored") or []) - (1 if r.get("_questions_not_a_list") else 0)
     what = ([f"ignored {n} malformed question(s)"] if n > 0 else []) + \
@@ -2138,6 +2152,7 @@ def cmd_init(_):
 def render_plan_md(key, plan):
     L = [f"# {key} — {plan.get('title','')}", "", f"ready: {plan.get('ready', True)}   status: {plan.get('_status','draft')}", ""]
     if plan_ignored_note(plan): L += [plan_ignored_note(plan), ""]
+    if plan_unpassed(plan): L += [plan_unpassed(plan), ""]
     if plan.get("questions"):
         L += ["## Questions for the human (answer with: forge plan answer KEY N \"...\")"] + \
              [f"{q.get('n', '?')}. [{q.get('to', '?')}] {q.get('question')}" if isinstance(q, dict) else f"- {q}" for q in plan["questions"]] + [""]
@@ -2146,6 +2161,8 @@ def render_plan_md(key, plan):
         L += ["## Context", "key files:"] + [f"- {k}" for k in ctx.get("key_files", [])]
         L += ["conventions:"] + [f"- {k}" for k in ctx.get("conventions", [])]
         L += [f"single-test command: `{ctx.get('test_cmd_single','')}`", ""]
+    if plan_decisions(plan):   # what every worker of the ticket is told, so you read it before you approve
+        L += ["## Decisions (every subtask follows them)"] + [f"- {squeezed(k)}: {squeezed(v if isinstance(v, str) else json.dumps(v))}" for k, v in plan["decisions"].items()] + [""]
     for st in plan.get("subtasks", []):
         L += [f"## {st['id']}  [{st.get('complexity','medium')}]", st["goal"], ""]
         if st.get("depends_on"): L += [f"depends on: {', '.join(st['depends_on'])}"]
@@ -2233,6 +2250,7 @@ def cmd_plan(args):
             tid = f"{key}--{st['id']}"[:60]
             spec = dict(st); spec.update({"ticket": key, "jira": jira_key(key), "title": prev.get("title", key), "repo": prev.get("_repo"),
                                           "plan_path": str(plans_dir(c) / key / "plan.json"), "context": prev.get("context", {}), "files_likely": st.get("files", [])})
+            if plan_decisions(prev): spec["decisions"] = prev["decisions"]
             save(tid, "spec.json", spec)
             set_state(tid, "owner" if st.get("owner") else "queued", rounds=0, red_rounds=0); ids.append(tid)
         for t in ids: print(f"  {squeezed(t)}  [{'OWNER' if load(t,'spec.json').get('owner') else level(load(t,'spec.json').get('complexity','medium'))}]")
@@ -2264,6 +2282,7 @@ def cmd_plan(args):
         if plan_ignored_note(plan) and "--force" not in args:   # a lost question may be the one that matters
             die(f"{key}'s plan has planner output forge ignored: {plan_ignored_note(plan)}. Read it, then forge plan revise {key} \"feedback\" to have it asked again, or forge plan approve {key} --force to go on without it"
                 + ("; --force also passes the other stop: the planner says the plan is not ready (open questions)" if not plan.get("ready", True) else ""))
+        if plan_unpassed(plan): print(f"{plan_unpassed(plan)} (plan-wide rules go in the top-level decisions object; forge plan revise {key} \"...\" asks again)")
         names = list(repos(c)); warn = []
         for st in plan.get("subtasks", []):
             if st.get("repo") and st["repo"] not in names: die(f"subtask {squeezed(st['id'])} names repo '{squeezed(st['repo'])}', which forge.json does not map ({', '.join(names)})")
@@ -2282,6 +2301,7 @@ def cmd_plan(args):
             spec = dict(st); spec.update({"ticket": key, "jira": jira_key(key), "title": plan.get("title", key), "repo": st.get("repo") or plan.get("_repo"),
                                           "plan_path": str(plans_dir(c) / key / "plan.json"),
                                           "context": plan.get("context", {}), "files_likely": st.get("files", [])})
+            if plan_decisions(plan): spec["decisions"] = plan["decisions"]
             if not st.get("owner") and st.get("complexity", "medium") in ("low", "medium") and random.random() < float(c.get("opus_control_rate", 0)):
                 spec["control"] = True   # control arm: starts on opus so tier cost can be compared on observed runs
             save(tid, "spec.json", spec)
@@ -2473,6 +2493,7 @@ def worker_prompt(spec, feedback=None):
     keys = ("goal", "complexity", "files", "interfaces", "tests_to_write", "steps", "acceptance", "out_of_scope")
     p = ["APPROVED PLAN — SUBTASK:", json.dumps({k: spec[k] for k in keys if k in spec}, indent=2)]
     if spec.get("context"): p += ["", "REPO CONTEXT (from the plan):", json.dumps(spec["context"], indent=2)]
+    if spec.get("decisions"): p += ["", "PLAN-WIDE DECISIONS (every subtask of this ticket follows them):", json.dumps(spec["decisions"], indent=2)]
     if feedback: p += ["", "REWORK — the reviewer rejected the previous attempt. Address every point:", feedback]
     return "\n".join(p)
 
