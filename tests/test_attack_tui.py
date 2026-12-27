@@ -115,6 +115,7 @@ class Commands(TuiCase):
         self.snap.update(loop=True, tasks=[task("5--t", "queued", after=[("5--a", "not pulled")])])
         step = self.tui.next_step(self.snap)
         self.assertEqual(step["cmd"], "forge status"); self.assertIn("pull", step["context"]); self.assertNotIn("not approved", step["context"])
+        self.assertIn("not pulled", "\n".join(self.draw().text()))   # and the row says it too
 
     def test_stopped_loop_with_ready_work_says_start_it(self):
         self.snap.update(loop=False, tasks=[task("5--t", "queued")]); self.assertEqual(self.tui.next_step(self.snap)["cmd"], "forge loop")

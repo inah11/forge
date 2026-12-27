@@ -2,6 +2,7 @@
 A real local git origin; `gh` and the worker are faked."""
 import contextlib
 import io
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -448,6 +449,33 @@ class CrossRepoDependencyTest(DependencyCase):
         self.assertEqual(self.started, [])
         self.assertIn("git fetch", out)
         self.assertEqual(self.forge.load("7--ui", "state.json")["state"], "queued")
+        self.assertIn("git fetch", self.status())   # the row says why it is not starting
+
+    def test_a_checkout_that_git_cannot_read_keeps_it_waiting(self):
+        self.pair(); self.merge_on_github()
+        self.tick(); self.pull_app()
+        (self.repo / ".git").rename(self.repo / ".git-away")   # a folder that is no longer a repo: git cannot say, which is not "pulled"
+        out = self.tick()
+        self.assertEqual(self.started, [])
+        self.assertIn(f"git -C {self.repo} pull", out)
+
+    def test_a_checkout_folder_that_is_gone_keeps_it_waiting_and_says_so(self):
+        self.pair(); self.merge_on_github()
+        self.tick(); self.pull_app()
+        shutil.rmtree(self.repo)
+        self.assertIn(f"git -C {self.repo} pull", self.tick()); self.assertEqual(self.started, [])
+        self.forge.save("7--ui", "state.json", {**self.forge.load("7--ui", "state.json"), "pull_for": {}})   # never pinned: the fetch has no folder
+        out = self.tick()
+        self.assertEqual(self.started, [])
+        self.assertIn("is not a folder", out); self.assertIn("not pulled", self.status())
+
+    def test_the_next_step_names_the_pull_also_while_another_task_runs(self):
+        self.pair(); self.merge_on_github(); self.tick()
+        nxt = lambda: self.forge.next_step(self.c, list(self.forge.all_tasks()))
+        self.assertIn(f"git -C {self.repo} pull", nxt()); self.assertIn("1 queued task(s) wait for your checkout", nxt())
+        self.sub("busy", "web", "running")
+        self.assertIn(f"git -C {self.repo} pull", nxt())
+        self.pull_app(); self.assertNotIn("pull", nxt())
 
     def test_a_dependency_in_the_same_repo_needs_no_pull(self):
         self.sub("api", "app", "approved", merged=True); self.sub("ui", "app", "queued", ["api"])
