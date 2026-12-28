@@ -152,7 +152,7 @@ Inside the sandbox:
 | macOS | `npm install -g @anthropic-ai/sandbox-runtime@0.0.83` (Node 22.12 or later). The sandbox itself is built into macOS. |
 | Linux | the same, plus `bubblewrap`, `socat` and `ripgrep`. Not yet tested with forge. |
 
-`install.sh` offers to install `srt`; `forge doctor` checks it is there and warns about a version other than the tested one.
+`install.sh` offers to install `srt` on its second run, once setup got through; `forge doctor` checks it is there and warns about a version other than the tested one.
 
 forge refuses to open to a sandbox any folder that holds your home folder, forge's Claude login or forge's own folder, so keep forge outside the repos it works on. A wrong type in `sandbox`, such as a string where a list belongs, stops forge. If something in `sandbox/` is locked so that forge cannot clear it, forge stops and says what to remove.
 
@@ -202,9 +202,9 @@ A Gradle or Android project on macOS (use your own JDK paths; `/usr/libexec/java
 
 ```
 git clone https://github.com/inah11/forge.git && cd forge
-./install.sh            # first run: offers srt, creates forge.json from forge.example.json
+./install.sh            # first run: creates forge.json from forge.example.json
 # edit forge.json (see below)
-./install.sh            # second run: writes hook settings, checks claude + git and your repos
+./install.sh            # second run: writes hook settings, checks claude + git and your repos, then offers srt (once)
 export PATH="$PWD/bin:$PATH"
 ```
 
