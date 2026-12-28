@@ -126,15 +126,18 @@ class PlannerAnswersReachThePlannerTest(NoCommentCase):
 
 
 class ForgeNextWithoutATrackerTest(NoCommentCase):
+    KEY = "ABC-7"   # a tracker of kind none takes keys that start with a letter
+
     def test_next_goes_from_refine_to_an_approvable_plan(self):
+        (self.tmp / "tickets" / f"{self.KEY}.md").write_text("# ABC-7\n\nThe export button is broken.\n")
         asks = {"verdict": "NOT_READY", "summary": "s", "questions": [dict(QUESTION)]}
         lead = {"proposals": [{"n": 1, "answer": ANSWER, "evidence": "e", "confidence": "high"}]}
         plan = {"title": "t", "ready": True, "questions": [], "subtasks": [{"id": "a", "goal": "g", "steps": [], "complexity": "low"}]}
         with self.agents(asks, lead, READY), mock.patch.object(self.forge, "ledger_record", mock.Mock()), \
                 mock.patch.object(self.forge, "decisions_context", lambda *a: ""), mock.patch.object(self.forge, "run_planner", lambda *a, **k: dict(plan)):
-            out, stopped = self.tolerant(self.forge.cmd_next, ["7", "--auto"])
+            out, stopped = self.tolerant(self.forge.cmd_next, [self.KEY, "--auto"])
         self.assertIsNone(stopped, out)
-        self.assertIn("forge plan approve 7", out)
+        self.assertIn(f"forge plan approve {self.KEY}", out)
         self.assertEqual(len(self.inputs), 3, self.inputs)
         self.assertIn(ANSWER, self.inputs[2])   # the second refiner run reads the answer
 

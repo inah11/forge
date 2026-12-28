@@ -1202,6 +1202,19 @@ def jira_comment(c, key, text):
     print(f"tracker: comment on {key}" + ("" if r.returncode == 0 else f" FAILED: {tracker_said(r.stderr)}"))
     return r.returncode == 0
 
+def comments_path(c, key): return plans_dir(c) / key / "comments.md"
+
+def keep_comment(c, key, body):
+    """This tracker has no comment command (issue 26): keep the comment where forge hands it to the agents, as it would have been posted
+    (the caller redacts it), in a file of forge's own, so a re-read of the ticket cannot overwrite it and ticket text cannot write in it."""
+    p = comments_path(c, key); p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f: f.write(f"\n### {now()}\n{body}\n")
+
+def kept_comments(c, key):
+    """The comments forge kept, as a block to put after the ticket text an agent reads; empty when there are none."""
+    p = comments_path(c, key); text = p.read_text().strip() if p.exists() else ""
+    return f"\n\nCOMMENTS KEPT BY FORGE (this tracker has no comment command; the questions and answers so far):\n{text}" if text else ""
+
 def jira_transition(c, key, state_name):
     state = tracker(c).get("states", {}).get(state_name)
     cmd = jira_cmd(c, "transition", key=key, state=state) if state else None
@@ -1612,7 +1625,11 @@ def cmd_refine(args):
                 body = "Refinement questions before this is picked up:\n" + "\n".join(line(q) for q in qs)
                 if qs:
                     print(reveal(redact(c, body)))   # jira_comment redacts body once: this is exactly what it posts
-                    if not tracker(c).get("comment"): print("\nthis tracker has no comment command; paste the comment above yourself (not marked posted)")
+                    if not tracker(c).get("comment"):
+                        keep_comment(c, key, redact(c, body))
+                        for q in qs: q["_posted"] = now()
+                        save_refine(c, key, r)
+                        print(f"\nthis tracker has no comment command: kept for the agents in {comments_path(c, key)} (marked posted; paste it on the ticket yourself if people need to see it)")
                     elif input("\nPost this comment to the tracker? [y/N] ").strip().lower() != "y": print("not posted")
                     elif jira_comment(c, key, body):
                         for q in qs: q["_posted"] = now()
@@ -1631,7 +1648,7 @@ def cmd_refine(args):
     xflags, xnote = cross_repo(c)
     refiner_cmd = lambda cwd: claude_cmd(c, PROMPTS / "refiner.md", REVIEWER_SETTINGS, allowed, 40, model, extra=xflags, cwd=cwd,
                                          unsandboxed=[f"{read[0]} *"] if read else [])   # the tracker read needs your login
-    body = (f"TICKET {key}:\n\n{ticket}\n\n{xnote}\n\n" +
+    body = (f"TICKET {key}:\n\n{ticket}{kept_comments(c, key)}\n\n{xnote}\n\n" +
             (f"Tracker read command for linked issues (the only command you may run; anything else is refused): {read[1]}" if read else "Tracker read command: (none; you may not run commands)"))
     m = re.search(r"^repo:\s*([\w-]+)", ticket, re.M)
     _, rpath, _, _ = repo_for(c, m.group(1) if m else None)
@@ -1725,7 +1742,7 @@ def answer_walkthrough(questions, proposals, auto=False):
 def post_answers(c, key, answers, heading):
     """Post answers as one comment, printed first exactly as posted (jira_comment redacts it once). An answer holding hidden
     content is held back whoever wrote it. Returns the answers to record. Stops if the tracker refused the comment. On a tracker
-    with no comment command nothing is posted and the answers still count, as before (see the tracker-less support issue)."""
+    with no comment command they are kept for the agents instead (keep_comment), and count."""
     line = lambda n, a: f"{n}. {a}".replace("\r\n", "\n")
     held = [(n, a) for n, a in answers if hidden_parts(redact(c, line(n, a)))]
     for n, a in held: print(f"!! answer {reveal(str(n))} holds hidden content; not posted:\n{reveal(redact(c, line(n, a)))}")
@@ -1736,7 +1753,8 @@ def post_answers(c, key, answers, heading):
     sent = jira_comment(c, key, body)
     if sent is False: die("the tracker refused the answers comment (error above); nothing recorded. The answers are printed above. "
                           "It may have gone through anyway (a timeout, say): check the ticket before answering again, or it is posted twice")
-    print(f"posted {len(answers)} answer(s) on {key}" if sent else "this tracker has no comment command: nothing posted")
+    if sent is None: keep_comment(c, key, redact(c, body))
+    print(f"posted {len(answers)} answer(s) on {key}" if sent else f"this tracker has no comment command: kept {len(answers)} answer(s) for the agents in {comments_path(c, key)}")
     return answers
 
 def print_left(key, left, props, kind):
@@ -1774,6 +1792,7 @@ def refine_answer(c, key, auto=False):
     if not qs: print("no open refinement questions"); return True
     tp = ticket_path(key); ticket = tp.read_text() if tp.exists() else cmd_ticket([key])
     m = re.search(r"^repo:\s*([\w-]+)", ticket, re.M); _, rpath, _, _ = repo_for(c, m.group(1) if m else None)
+    ticket += kept_comments(c, key)
     props = techlead_answers(c, key, ticket, qs, rpath)
     answers, left = answer_walkthrough(qs, props, auto)
     done = {n for n, _ in post_answers(c, key, answers, "Answers to refinement questions (tech lead, confirmed by owner):")}
@@ -1787,7 +1806,7 @@ def refine_answer(c, key, auto=False):
 def plan_answer(c, key, auto=False):
     plan = read_plan(c, key); qs = plan.get("questions") or []
     if not qs: print("no open planner questions"); return True
-    ticket = Path(plan["_ticket"]).read_text(); rpath = repos(c).get(plan.get("_repo")) or c["repo"]
+    ticket = Path(plan["_ticket"]).read_text() + kept_comments(c, key); rpath = repos(c).get(plan.get("_repo")) or c["repo"]
     props = techlead_answers(c, key, ticket, qs, rpath)
     answers, left = answer_walkthrough(qs, props, auto)
     posted = post_answers(c, key, answers, "Answers to planner questions (tech lead, confirmed by owner):")   # only these reach the planner
@@ -1816,7 +1835,7 @@ def cmd_next(args):
         if r.get("verdict") == "READY" and not [q for q in r.get("questions", []) if q["to"] != "tech-lead"]:
             break
         if not refine_answer(c, key, auto): print("stopping: a refinement question needs you"); return
-        cmd_ticket([key])
+        if tracker(c).get("view"): cmd_ticket([key])   # with no way to read the ticket again, the answers kept by forge are what the refiner gets
     r = load_refine(c, key)
     if r.get("verdict") != "READY":
         qs = r.get("questions", [])
@@ -1830,7 +1849,7 @@ def cmd_next(args):
     plan = read_plan(c, key)
     if plan.get("questions"):
         if not plan_answer(c, key, auto): print("stopping: a planner question needs you"); return
-        cmd_ticket([key])
+        if tracker(c).get("view"): cmd_ticket([key])
     print(f"\n→ read {plans_dir(c)/key/'plan.md'}, then: forge plan approve {key}")
 
 # ---------------------------------------------------------------- discover (product team)
@@ -2221,9 +2240,14 @@ def cmd_plan(args):
         if len(args) >= 4 and not args[2].startswith("--"): direct_answer(c, args[1], number_arg(args[2]), args[3], "plan"); return
         plan_answer(c, args[1], "--auto" in args); return
     if sub == "revise":
-        key, fb = args[1], args[2]
-        prev = read_plan(c, key); plan = run_planner(c, Path(prev["_ticket"]).read_text(), prev, fb, repo=repos(c).get(prev.get("_repo")))
+        key, fb = args[1], (args[2] if len(args) > 2 else "")
+        prev = read_plan(c, key)
+        unsent = [a for a in prev.get("_owner_answers", []) if not a.get("_sent")]   # your direct answers (forge plan answer KEY N "..."), sent once
+        if unsent: fb = (fb + "\n\n" if fb else "") + "Answers to your questions:\n" + "\n".join(f"{a['n']}. {a['answer']}" for a in unsent)
+        if not fb: die(f"nothing to revise {key} with: give feedback (forge plan revise {key} \"...\") or answer a planner question first (forge plan answer {key} N \"...\")")
+        plan = run_planner(c, Path(prev["_ticket"]).read_text() + kept_comments(c, key), prev, fb, repo=repos(c).get(prev.get("_repo")))
         plan["_repo"] = prev.get("_repo")
+        plan["_owner_answers"] = [dict(a, _sent=a.get("_sent") or now()) for a in prev.get("_owner_answers", [])]
         d = write_plan(c, key, plan, prev["_ticket"]); print(f"revised -> {d/'plan.md'}"); _plan_report(key, plan, d); return
     if sub == "extend":
         # A defect found after merge (typically by an owner-run live test): the planner adds subtasks to an approved plan; nothing existing is re-run.
@@ -2243,7 +2267,7 @@ def cmd_plan(args):
         fb = ("DEFECT FOUND AFTER MERGE. The previous plan's subtasks are already merged into main; do NOT repeat or modify them. "
               "Return the same JSON shape with ONLY NEW subtasks (new ids) that fix the defect below, with tests first, honouring the design rules. "
               "Read the merged code in the repo before planning.\n\nDEFECT:\n" + defect)
-        plan = run_planner(c, Path(prev["_ticket"]).read_text(), prev, fb, repo=rpath)
+        plan = run_planner(c, Path(prev["_ticket"]).read_text() + kept_comments(c, key), prev, fb, repo=rpath)
         have = {st["id"] for st in prev["subtasks"]}
         new = [st for st in plan.get("subtasks", []) if st["id"] not in have]
         if not new: die("planner returned no new subtasks")
@@ -2339,6 +2363,7 @@ def cmd_plan(args):
     if c.get("require_refine", True) and "--force" not in args and not (r and r.get("_accepted")):
         die(f"{key} has not been accepted as READY. Run `forge refine {key}` then `forge refine accept {key}`, or pass --force.")
     if r: ticket += "\n\nREFINEMENT (already answered/accepted):\n" + json.dumps({k: v for k, v in r.items() if not k.startswith("_")}, indent=2)
+    ticket += kept_comments(c, key)
     m = re.search(r"^repo:\s*([\w-]+)", ticket, re.M)
     want = args[args.index("--repo") + 1] if "--repo" in args else (m.group(1) if m else None)
     mapped = [k for k in repos(c) if not k.startswith("_")]
