@@ -142,6 +142,74 @@ class ForgeNextWithoutATrackerTest(NoCommentCase):
         self.assertIn(ANSWER, self.inputs[2])   # the second refiner run reads the answer
 
 
+class EveryAgentThatReadsTheTicketGetsWhatWasKeptTest(NoCommentCase):
+    KEPT = "Which browsers? Firefox and Chrome"
+
+    def planner_inputs(self, fn, *args, key="7"):
+        seen = []
+
+        def planner(c, ticket_text, prev=None, feedback=None, repo=None):
+            seen.append(ticket_text)
+            return {"title": "t", "ready": True, "questions": [], "subtasks": [{"id": "fix", "goal": "g", "steps": [], "complexity": "low"}]}
+        self.forge.keep_comment(self.c, key, self.KEPT)
+        with mock.patch.object(self.forge, "run_planner", planner):
+            out, stopped = self.tolerant(fn, *args)
+        return seen, out, stopped
+
+    def stored_plan(self, key="7", **extra):
+        (self.tmp / "plans" / key).mkdir(exist_ok=True)
+        (self.tmp / "plans" / key / "plan.json").write_text(json.dumps(
+            {"title": "t", "questions": [], "subtasks": [{"id": "old", "goal": "g"}], "_ticket": str(self.tmp / "tickets" / f"{key}.md"), "_repo": "app", **extra}))
+
+    def test_the_first_plan_gets_it(self):
+        (self.tmp / "tickets" / "ABC-7.md").write_text("# ABC-7\n\nThe export button is broken.\n")
+        (self.tmp / "plans" / "ABC-7").mkdir()
+        self.forge.save_refine(self.c, "ABC-7", {**READY, "_accepted": True})
+        seen, out, stopped = self.planner_inputs(self.forge.cmd_plan, ["ABC-7"], key="ABC-7")
+        self.assertTrue(seen and self.KEPT in seen[0], f"{seen} {stopped} {out}")
+
+    def test_revise_gets_it(self):
+        self.stored_plan()
+        seen, out, stopped = self.planner_inputs(self.forge.cmd_plan, ["revise", "7", "shorter please"])
+        self.assertTrue(seen and self.KEPT in seen[0], f"{seen} {stopped} {out}")
+
+    def test_extend_gets_it(self):
+        self.stored_plan(_status="approved")
+        seen, out, stopped = self.planner_inputs(self.forge.cmd_plan, ["extend", "7", "the button still fails"])
+        self.assertTrue(seen and self.KEPT in seen[0], f"{seen} {stopped} {out}")
+
+    def test_the_tech_lead_answering_the_planners_questions_gets_it(self):
+        self.stored_plan(questions=[{"n": 1, "to": "tech-lead", "question": "Which DB?"}])
+        self.forge.keep_comment(self.c, "7", self.KEPT)
+        with self.agents({"proposals": []}), mock.patch.object(self.forge, "ledger_record", mock.Mock()), mock.patch.object(self.forge, "decisions_context", lambda *a: ""):
+            out, stopped = self.run_cmd(self.forge.plan_answer, self.c, "7", False)
+        self.assertTrue(self.inputs and self.KEPT in self.inputs[-1], self.inputs)
+
+    def test_next_does_not_re_read_the_ticket_after_a_planner_answer_either(self):
+        key = "ABC-7"
+        (self.tmp / "tickets" / f"{key}.md").write_text("# ABC-7\n\nThe export button is broken.\n")
+        (self.tmp / "plans" / key).mkdir()
+        self.forge.save_refine(self.c, key, {**READY, "_accepted": True})
+        asks = {"title": "t", "ready": False, "questions": [{"n": 1, "to": "tech-lead", "question": "Which DB?"}], "subtasks": []}
+        done = {"title": "t", "ready": True, "questions": [], "subtasks": [{"id": "a", "goal": "g", "steps": [], "complexity": "low"}]}
+        replies = [dict(asks), dict(done)]
+        lead = {"proposals": [{"n": 1, "answer": "Postgres", "evidence": "e", "confidence": "high"}]}
+        with self.agents(lead), mock.patch.object(self.forge, "ledger_record", mock.Mock()), mock.patch.object(self.forge, "decisions_context", lambda *a: ""), \
+                mock.patch.object(self.forge, "run_planner", lambda *a, **k: replies.pop(0)):
+            out, stopped = self.tolerant(self.forge.cmd_next, [key, "--auto"])
+        self.assertIsNone(stopped, out)
+        self.assertIn(f"forge plan approve {key}", out)
+
+
+class WhatIsKeptIsRedactedLikeWhatWouldHaveBeenPostedTest(NoCommentCase):
+    def test_a_redacted_term_is_not_kept(self):
+        self.c["redact"] = {"acme": "the client"}
+        self.store_refinement(dict(QUESTION))
+        out, stopped = self.run_cmd(self.forge.cmd_refine, ["answer", "7", "1", "Acme uses Firefox"])
+        self.assertIsNone(stopped, out)
+        self.assertIn("the client uses Firefox", self.kept()); self.assertNotIn("Acme", self.kept())
+
+
 class NothingIsKeptWhenThereIsAPlaceToPostTest(NoCommentCase):
     tracker = {"kind": "github", "repo": "you/app"}
 
