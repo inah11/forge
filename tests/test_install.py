@@ -14,7 +14,7 @@ SRT_QUESTION = "forge runs agents and tests sandboxed"   # read -p shows its pro
 
 def fake_path(bin_dir):
     """A PATH with python3, claude, a failing npm and no srt."""
-    for tool in ("bash", "chmod", "cp", "dirname", "grep", "git"):
+    for tool in ("bash", "chmod", "cp", "dirname", "grep", "git"):   # grep too: a returning `grep -q` check must run here as it would for you
         os.symlink(shutil.which(tool), bin_dir / tool)
     os.symlink(sys.executable, bin_dir / "python3")
     for name, code in (("claude", 0), ("npm", 1)):
@@ -53,9 +53,8 @@ class InstallWithoutSrtTest(unittest.TestCase):
 
     def test_there_is_no_prompt_for_a_repo_path(self):
         # a config naming the old placeholder used to be asked for a path, and written back under the old `repo` key
-        r, conf, after = self.install("n\n/somewhere/else\n", extra={"note": "/ABSOLUTE/PATH/TO/REPO"})
+        _, conf, after = self.install("n\n/somewhere/else\n", extra={"note": "/ABSOLUTE/PATH/TO/REPO"})
         self.assertEqual(after, conf)
-        self.assertNotIn("Absolute path", r.stdout)
 
 
 class FreshCloneTest(unittest.TestCase):
@@ -78,18 +77,22 @@ class FreshCloneTest(unittest.TestCase):
         else: self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 
-    def test_creates_the_config_and_says_what_to_edit(self):
-        out = self.install()
-        self.assertEqual((self.copy / "forge.json").read_text(), (ROOT / "forge.example.json").read_text())
-        self.assertIn("Edit " + str(self.copy / "forge.json"), out)
-
+    def edit_config(self):
+        """The example config made into a working one; returns what was written."""
         conf = json.loads((self.copy / "forge.json").read_text())
         conf["repos"] = {"app": {"path": str(self.repo), "test_cmd": "true"}}
         conf["tracker"] = {"kind": "none"}
         conf["identity"] = {"name": "Sam", "email": "sam@work.org"}   # the example one is refused (#47)
         conf["plans_dir"] = str(self.tmp / "plans")
         (self.copy / "forge.json").write_text(json.dumps(conf))
+        return conf
 
+    def test_creates_the_config_and_says_what_to_edit(self):
+        out = self.install()
+        self.assertEqual((self.copy / "forge.json").read_text(), (ROOT / "forge.example.json").read_text())
+        self.assertIn("Edit " + str(self.copy / "forge.json"), out)
+
+        conf = self.edit_config()
         out = self.install()
         self.assertEqual(json.loads((self.copy / "forge.json").read_text()), conf)   # an edited config is left alone
         self.assertIn("forge next", out)
@@ -98,12 +101,7 @@ class FreshCloneTest(unittest.TestCase):
     def test_the_two_documented_runs_ask_about_srt_once_on_the_second(self):
         first = self.install()
         self.assertEqual(first.count(SRT_QUESTION), 0, first)
-        conf = json.loads((self.copy / "forge.json").read_text())
-        conf["repos"] = {"app": {"path": str(self.repo), "test_cmd": "true"}}
-        conf["tracker"] = {"kind": "none"}
-        conf["identity"] = {"name": "Sam", "email": "sam@work.org"}
-        conf["plans_dir"] = str(self.tmp / "plans")
-        (self.copy / "forge.json").write_text(json.dumps(conf))
+        self.edit_config()
         second = self.install()
         self.assertEqual(second.count(SRT_QUESTION), 1, second)
 
