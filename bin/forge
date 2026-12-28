@@ -4230,15 +4230,15 @@ Stops early with a line saying what to do; follow it.""",
   "plan": """forge plan KEY [--repo NAME] | show | answer | revise KEY "fb" | extend KEY "defect" [--defect-in a,b] | approve | withdraw | list
 plan KEY       planner writes plans/KEY/plan.{json,md}; repo from the ticket's `repo:` line or --repo; refuses to guess when several are mapped
 answer KEY     tech lead drafts answers to the planner's questions, you confirm, planner revises
-answer KEY N "text"   answer planner question N yourself (no agents); then plan revise KEY
-revise KEY     re-plan with your feedback in prose
+answer KEY N "text"   answer planner question N yourself (no agents); then plan revise KEY (it sends your direct answers once; no feedback needed)
+revise KEY     re-plan with your feedback in prose, and any direct answers of yours not yet sent
 extend KEY     after a merge turned out defective: planner adds NEW subtasks only, with the approved `decisions` (new or changed ones it proposes are named, not passed on); --defect-in records which subtasks produced it (false-accept count)
 approve KEY    stops while the planner's questions were ignored as malformed (revise the plan, or --force); turns subtasks into tasks, each with the plan's `decisions` (rules for every subtask; shown in plan.md) next to `context`, and names top-level plan keys it does not pass on (`not passed to workers`); owner subtasks get state owner; the loop may now start workers. CHECK THE REPO COLUMN in forge status first.
 withdraw KEY   undo approve: stops any running worker, removes worktrees and the tasks; plan is a draft again
 Nothing runs until approve.""",
   "refine": """forge refine KEY | show | post | accept | answer KEY [--auto]
 refine KEY     refiner re-reads the ticket and says READY or NOT_READY with questions (reporter = you; tech-lead = sourced by the tech lead)
-answer KEY     tech lead drafts answers; you confirm (Enter accept, type your own, h keep for later, q stop); posted on the issue
+answer KEY     tech lead drafts answers; you confirm (Enter accept, type your own, h keep for later, q stop); posted on the issue (no comment command: kept in plans/KEY/comments.md for the agents)
 answer KEY N "text"   answer question N yourself; posted and marked, no agents run. Use it for the ones you kept with h.
 post KEY       posts the reporter/platform questions as one comment (asks first; a question with hidden content is held back), then walks the refiner's proposed ticket edits: a diff of exactly what would be written against the current title or description, hidden characters and HTML comments shown; an edit that adds hidden content is never offered; the rest are applied only on y
 accept KEY     mark READY so plan can run (forge next does this itself)
