@@ -103,33 +103,33 @@ class FailedCommentTest(CommentCase):
 
 
 class NoCommentCommandTest(CommentCase):
-    """tracker kind "none": nothing can be posted. Answers count as they did before (the plan walkthrough hands them to the
-    planner directly), and forge says plainly that nothing was posted. Proper tracker-less support is a separate issue."""
+    """tracker kind "none": nothing can be posted. forge keeps the questions and answers for the agents instead (issue 26,
+    tests/test_no_comment_tracker.py) and says plainly that nothing went to a tracker."""
 
     def setUp(self):
         super().setUp()
         self.c["tracker"] = {"kind": "none"}
 
-    def test_questions_are_shown_to_paste_and_stay_unposted(self):
+    def test_questions_are_shown_and_kept_for_the_agents(self):
         self.save()
         out, _ = self.run_forge(lambda: self.forge.cmd_refine(["post", "7"]), [])   # nothing to confirm
         self.assertIn("Which browser?", out)
         self.assertIn("no comment command", out)
-        self.assertFalse(self.question().get("_posted"))
+        self.assertTrue(self.question().get("_posted"))   # kept by forge, which is where the next refiner reads it
 
     def test_plan_answers_still_reach_the_planner(self):
         out, done = self.plan_answer()
         self.assertTrue(done)
         self.planner.assert_called_once()
         self.assertIn("Postgres", self.planner.call_args.args[3])
-        self.assertIn("nothing posted", out)
+        self.assertIn("kept 1 answer", out)
         self.assertNotIn("posted 1 answer", out)
 
-    def test_refine_and_direct_answers_count_as_before(self):
+    def test_refine_and_direct_answers_count_and_are_kept(self):
         out, done = self.refine_answer()
         self.assertTrue(done)
         self.assertTrue(self.question().get("_answered"))
-        self.assertIn("nothing posted", out)
+        self.assertIn("kept 1 answer", out)
         self.save()
         out, _ = self.run_forge(lambda: self.forge.cmd_refine(["answer", "7", "1", "Safari"]))
         self.assertTrue(self.question().get("_answered"))
