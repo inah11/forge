@@ -242,7 +242,7 @@ class ForgeSaysWhatToDoTest(PublishCase):
     def test_the_tui_names_it_too(self):
         tui = self.forge.load_tui()
         snap = {"time": "10:00", "version": "0", "spend": 0, "loop": True, "loop_cmd": "forge loop", "closed": [], "error": "",
-                "tasks": [tui_task(ID, "approved", pr="", merged=False), tui_task("7--web", "queued", after=[(ID, "not merged")])]}
+                "tasks": [tui_task(ID, "approved", pr="", merged=False, publishable=True), tui_task("7--web", "queued", after=[(ID, "not merged")])]}
         step = tui.next_step(snap)
         self.assertIn(f"forge approve {ID} --merge", step["cmd"]); self.assertNotIn("gh pr view", step["cmd"])
 
@@ -252,3 +252,39 @@ class ForgeSaysWhatToDoTest(PublishCase):
             self.forge.review_prompt(ID, mock.Mock(), [])
         self.assertTrue(said and "commit only" not in said[0], said)
         self.assertNotIn("commit only", self.forge.HELP["review"])
+
+
+class ATaskApprovedBeforeForgeRecordedWhatYouReviewedTest(PublishCase):
+    """Tasks approved before issue 13 have no `reviewed` record, so the branch cannot be checked: forge must not point at a command that refuses."""
+    def old(self):
+        self.committed(); st = self.state(); st.pop("reviewed"); self.forge.save(ID, "state.json", st)
+
+    def test_the_refusal_says_there_is_no_record_not_that_the_branch_changed(self):
+        self.old()
+        out, stopped = self.approve("--merge")
+        self.assertIsNotNone(stopped); self.assertEqual(self.gh, []); self.assertFalse(self.on_origin())
+        self.assertIn("before forge recorded", stopped); self.assertIn("--merged", stopped); self.assertNotIn("different change", stopped)
+
+    def test_the_status_note_does_not_offer_the_command_that_refuses(self):
+        self.old()
+        tasks = {t: (s, st) for t, s, st in self.forge.all_tasks()}
+        note = self.forge.status_note(ID, *tasks[ID], tasks, self.c)
+        self.assertNotIn("--pr | --merge", note); self.assertIn("--merged", note)
+
+    def test_the_next_line_does_not_offer_it_either(self):
+        self.old(); self.task("7", "web", "queued", ["api"])
+        nxt = self.forge.next_step(self.c, list(self.forge.all_tasks()))
+        self.assertNotIn(f"forge approve {ID} --merge ", nxt); self.assertIn("--merged", nxt)
+
+    def test_the_tui_does_not_offer_it_either(self):
+        tui = self.forge.load_tui()
+        snap = {"time": "10:00", "version": "0", "spend": 0, "loop": True, "loop_cmd": "forge loop", "closed": [], "error": "",
+                "tasks": [tui_task(ID, "approved", pr="", merged=False, publishable=False), tui_task("7--web", "queued", after=[(ID, "not merged")])]}
+        self.assertNotIn(f"forge approve {ID} --merge", tui.next_step(snap)["cmd"])
+
+    def test_the_tui_snapshot_says_whether_it_can_be_published(self):
+        self.committed()
+        snap = {t["id"]: t for t in self.forge.dashboard_data(self.c)["tasks"]}
+        self.assertTrue(snap and snap[ID]["publishable"])
+        st = self.state(); st.pop("reviewed"); self.forge.save(ID, "state.json", st)
+        self.assertFalse({t["id"]: t for t in self.forge.dashboard_data(self.c)["tasks"]}[ID]["publishable"])
