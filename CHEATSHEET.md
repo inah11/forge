@@ -51,7 +51,7 @@ Commits as you, pushes, opens the PR, squash-merges, deletes the branch, pulls m
 
 A task that depends on another starts only when that one is **merged** (`forge status` notes `after api (PR not merged)`). The loop checks the PR itself. A task committed with no PR (`forge status` notes `committed, no PR`): `forge approve <id> --merge` (or `--pr` to open it only). If you merged some other way and forge does not notice: `forge approve <id> --merged`. A dependency in **another repo** must also be in your checkout of that repo, which the worker reads: until it is, the row says `after api (not pulled)` and `forge status` and the loop print the `git -C <path> pull --ff-only origin main` to run.
 
-Approve commits only what the saved diff showed. If the worktree changed since (your own edit too), it refuses: `forge review <id> --refresh` shows the diff as it is now, then approve. The tech lead does not look again.
+A comment or state change the tracker refuses (plan approved, the PR link, ready for review, owner-run PASS) prints `!! ... is NOT on KEY` with the text to post by hand; the local step still stands. Approve commits only what the saved diff showed. If the worktree changed since (your own edit too), it refuses: `forge review <id> --refresh` shows the diff as it is now, then approve. The tech lead does not look again.
 
 Reject with a tag so the outcomes table stays honest:
 ```
@@ -64,7 +64,7 @@ When every subtask of the ticket is approved:
 forge ticket close 3
 forge next 4
 ```
-`ticket close` checks that every subtask is merged (with a PR or without), checks every repo the ticket's subtasks live in, then runs each repo's tests on origin's main (nothing closes if any is red; the comment names each run), writes `docs/forge/<key>/audit.md` and `tutorial.md` (the ticket in plain words), shows them and the closing comment, and asks `merge? [y/N]`. On `y` it publishes them as their own PR and closes the issue; anything else publishes nothing, withdraws nothing and leaves the issue open. With no files to show (audit off or already committed) it still asks before posting the closing comment. Read them for secrets before you say yes. Nothing else closes issues. If the tutorial step fails the audit still ships; see `logs/tutorial-<key>-*.log`.
+`ticket close` checks that every subtask is merged (with a PR or without), checks every repo the ticket's subtasks live in, then runs each repo's tests on origin's main (nothing closes if any is red; the comment names each run), writes `docs/forge/<key>/audit.md` and `tutorial.md` (the ticket in plain words), shows them and the closing comment, and asks `merge? [y/N]`. On `y` it publishes them as their own PR and closes the issue; anything else publishes nothing, withdraws nothing and leaves the issue open. With no files to show (audit off or already committed) it still asks before posting the closing comment. Read them for secrets before you say yes. Nothing else closes issues. The ticket is marked closed only after the tracker accepted the close: if it refused, close stops, says so and names the retry (check the issue first, a timeout may have gone through); a retry does not post the closing comment twice or lose the audit PR link. If the tutorial step fails the audit still ships; see `logs/tutorial-<key>-*.log`.
 
 A tutorial for a ticket closed earlier, or one you want redone (shown and confirmed the same way):
 ```
