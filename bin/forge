@@ -3799,6 +3799,10 @@ def level(value):
     """A rating or complexity an agent wrote: shown only when it is one of the three words."""
     return value if value in ("low", "medium", "high") else "?"
 
+def can_publish_later(st):
+    """A committed task forge can push later: it has a branch and the record of what you reviewed, which the later publish checks the branch against. Tasks approved before issue 13 have no record."""
+    return bool(st.get("branch") and (st.get("reviewed") or {}).get("tree"))
+
 def status_note(tid, spec, st, tasks, c):
     """One short phrase per row: what the row is waiting for, or what you do about it."""
     s = st["state"]
@@ -3809,7 +3813,7 @@ def status_note(tid, spec, st, tasks, c):
     if s == "needs_human": return "you: forge review --open"
     if s == "owner": return ("you: forge owner run " + tid) if spec.get("owner_run") else ("you: do it by hand, then forge approve " + tid)
     if s == "failed": return ("worker: " if any(str(st.get("reason") or "").startswith(k) for k in ("wrong repo", "already done", "blocked", "needs decision", "unknown")) else "env: ") + squeezed(st.get("reason") or "")[:70]
-    if s == "approved": return "merged" if st.get("merged") else ("PR open" if st.get("pr_url") else f"committed, no PR: forge approve {tid} --pr | --merge" if st.get("branch") else "committed")
+    if s == "approved": return "merged" if st.get("merged") else ("PR open" if st.get("pr_url") else f"committed, no PR: forge approve {tid} --pr | --merge" if can_publish_later(st) else f"committed, no PR: push it yourself, then forge approve {tid} --merged" if st.get("branch") else "committed")
     if s == "withdrawn": return f"superseded by #{st.get('superseded_by')}"
     return ""
 
@@ -3873,7 +3877,7 @@ def next_step(c, rows):
     waits = {t: waiting_on(t, tasks, c) for t in queued}
     held = {(t, tasks[d][1]["pr_url"]) for t in queued for d, why in waits[t] if why == "not merged" and tasks[d][1].get("pr_url")}
     merge = f"merge {', '.join(sorted({pr for _, pr in held}))}; {len({t for t, _ in held})} queued task(s) wait for it (the loop notices on its next tick)"
-    bare = {d for t in queued for d, why in waits[t] if why == "not merged" and not tasks[d][1].get("pr_url") and tasks[d][1].get("branch")}   # committed, no PR (issue 100)
+    bare = {d for t in queued for d, why in waits[t] if why == "not merged" and not tasks[d][1].get("pr_url") and can_publish_later(tasks[d][1])}   # committed, no PR (issue 100)
     publish_it = f"forge approve {sorted(bare)[0]} --merge (or --pr to open it only); {len({t for t in queued for d, why in waits[t] if d in bare})} queued task(s) wait for it to be merged" if bare else ""
     pulls = {(t, d) for t in queued for d, why in waits[t] if why == "not pulled"}
     pull = f"pull {' and '.join(sorted({pull_command(c, repo_for(c, tasks[d][0])[1]) for _, d in pulls}))}; {len({t for t, _ in pulls})} queued task(s) wait for your checkout (the loop notices on its next tick)"
@@ -3936,7 +3940,7 @@ def dashboard_data(c, detail=None):
                       "model": str(st.get("model") or "-"), "rounds": int(st.get("rounds") or 0), "red": int(st.get("red_rounds") or 0),
                       "risk": risk if risk in ("low", "medium", "high") else "-", "goal": str(spec.get("goal") or ""), "reason": why if s == "failed" else stuck, "fetch_failed": bool(stuck),
                       "failure": f"worker: {kind}, see reason" if kind else "env: see reason", "since": clock(st.get("started")) if s == "running" else "",
-                      "after": waiting_on(tid, states, c) if s == "queued" else [], "merged": bool(s == "approved" and counts_as_merged(spec, st)), "pr": str(st.get("pr_url") or ""),
+                      "after": waiting_on(tid, states, c) if s == "queued" else [], "merged": bool(s == "approved" and counts_as_merged(spec, st)), "pr": str(st.get("pr_url") or ""), "publishable": can_publish_later(st),
                       "owner_run": bool(spec.get("owner_run")), "verdict": verdict, "not_reviewed": "" if (d / "gate.log").exists() else "tests never ran",
                       "findings": [f"{f.get('issue')} ({f.get('severity')}, {f.get('file')}:{f.get('line')})" if isinstance(f, dict) else str(f) for f in found],
                       "review": str(rv.get("summary_for_human") or ""), "history": hist, "no_summary": "" if (d / "worker.log").exists() else "the worker never started",
@@ -4086,12 +4090,13 @@ def publish_committed(c, tid, st, spec, args):
     if "-m" in args: die(f"{tid} is already committed: its message stays, so -m is not used here")
     if st.get("pr_url") and flag == "--pr": die(f"{tid} already has a PR: {st['pr_url']} (forge approve {tid} --merge merges it)")
     if not shutil.which("gh"): die(f"gh not found: forge cannot open or merge a PR. Install gh, then forge approve {tid} {flag}")
+    if not (st.get("reviewed") or {}).get("tree"): die(f"{tid} was approved before forge recorded what you reviewed, so it cannot check {branch}; nothing pushed. Read it, push and merge it yourself, then forge approve {tid} --merged")
     wt = Path(st["worktree"]) if st.get("worktree") and Path(st["worktree"]).exists() else None
     cwd = wt or Path(st.get("repo_path") or c["repo"])
     reviewed = st.get("reviewed") or {}
     tree = sh(["git", "rev-parse", f"{branch}^{{tree}}"], cwd=cwd, check=False).stdout.strip()
     parent = sh(["git", "rev-parse", f"{branch}^"], cwd=cwd, check=False).stdout.strip()
-    if not reviewed.get("tree") or tree != reviewed["tree"] or parent != reviewed.get("head"):
+    if tree != reviewed["tree"] or parent != reviewed.get("head"):
         die(f"{tid}: {branch} is not what you reviewed (it holds a different change, or another commit); nothing pushed. Look at it: git log {branch}")
     pr_url = st.get("pr_url")
     if pr_url:
