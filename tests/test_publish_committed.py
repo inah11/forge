@@ -9,8 +9,14 @@ A real local git origin; `gh` is faked.
 """
 import contextlib
 import io
+import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 from unittest import mock
+
+from test_attack_approve import ApproveCase
+from test_attack_escape import git
 
 from test_attack_tui import task as tui_task
 from test_dependencies import DependencyCase
@@ -88,6 +94,12 @@ class PublishACommittedTaskTest(PublishCase):
         create = self.calls("gh pr create")
         self.assertTrue(create and "#7 api: the api work" in create[0], create)
 
+    def test_the_ticket_gets_the_pr_link(self):
+        self.committed()
+        self.approve("--pr")
+        said = self.calls("gh issue comment")
+        self.assertTrue(said and PR in said[0], said)
+
     def test_pr_alone_opens_it_and_does_not_merge(self):
         self.committed(); self.task("7", "web", "queued", ["api"])
         out, stopped = self.approve("--pr")
@@ -107,6 +119,14 @@ class PublishACommittedTaskTest(PublishCase):
         self.git("worktree", "remove", "--force", str(self.wt))
         out, stopped = self.approve("--pr")
         self.assertIsNone(stopped, out); self.assertTrue(self.on_origin()); self.assertEqual(self.state()["pr_url"], PR)
+
+
+    def test_a_push_that_fails_stops_it_and_changes_nothing(self):
+        self.committed()
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        out, stopped = self.approve("--pr")
+        self.assertIsNotNone(stopped, out); self.assertIn("push failed", stopped)
+        self.assertEqual(self.gh, []); self.assertEqual((self.state()["pr_url"], self.state()["merged"]), (None, False))
 
 
 class ATaskThatAlreadyHasAPrTest(PublishCase):
@@ -178,6 +198,27 @@ class GhMissingAtTheFirstApproveTest(PublishCase):
         text, pushed, pr_url, merged = self.forge.publish(self.c, ID, st, self.wt, "s", "b", ["--pr"])
         self.assertTrue(pushed); self.assertIsNone(pr_url)
         self.assertIn("gh not found", text); self.assertIn("no PR opened", text)
+
+
+class TheFirstApproveStillPublishesTest(ApproveCase):
+    def test_pr_pushes_and_opens_the_pr_at_the_first_approve(self):
+        f, gh = self.forge, []
+        bare = Path(tempfile.mkdtemp()) / "origin.git"; self.addCleanup(shutil.rmtree, bare.parent, True)
+        git(self.worktree, "init", "-q", "--bare", "-b", "main", str(bare)); git(self.worktree, "remote", "add", "origin", str(bare))
+        real_sh = f.sh
+
+        def fake_sh(cmd, cwd=None, check=True, capture=True, env=None):
+            line = cmd if isinstance(cmd, str) else " ".join(cmd)
+            if "gh " in line:
+                gh.append(line); return subprocess.CompletedProcess(cmd, 0, stdout=PR + "\n", stderr="")
+            return real_sh(cmd, cwd, check, capture, env)
+        self.round()
+        with mock.patch.object(f, "sh", fake_sh), mock.patch.object(f.shutil, "which", lambda n, *a, **k: "/usr/bin/gh" if n == "gh" else shutil.which(n, *a, **k)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            f.cmd_approve([self.tid, "-m", "m", "--pr"])
+        self.assertTrue([l for l in gh if "gh pr create" in l], gh)
+        self.assertEqual((self.state()["state"], self.state()["pr_url"]), ("approved", PR))
+        self.assertIn("feat/7", git(self.worktree, "ls-remote", "--heads", "origin"))
 
 
 class ForgeSaysWhatToDoTest(PublishCase):
