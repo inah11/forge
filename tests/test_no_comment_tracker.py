@@ -118,6 +118,25 @@ class PlannerAnswersReachThePlannerTest(NoCommentCase):
         self.c["tracker"] = {"kind": "github", "repo": "you/app"}
         self.answer_then_revise()
 
+    def test_a_direct_answer_is_not_lost_when_the_tech_lead_answers_the_rest(self):
+        self.c["tracker"] = {"kind": "github", "repo": "you/app"}   # with no comment command it also arrives through comments.md
+        (self.tmp / "plans" / "7" / "plan.json").write_text(json.dumps(
+            {"title": "t", "ready": False, "subtasks": [], "_ticket": str(self.tmp / "tickets" / "7.md"), "_repo": "app",
+             "questions": [{"n": 1, "to": "owner", "question": "Which tag format?"}, {"n": 2, "to": "tech-lead", "question": "Which DB?"}]}))
+        out, stopped = self.run_cmd(self.forge.cmd_plan, ["answer", "7", "1", PLANNER_ANSWER])
+        self.assertIsNone(stopped, out)
+        seen = []
+
+        def planner(c, ticket_text, prev=None, feedback=None, repo=None):
+            seen.append(f"{ticket_text}\n{feedback or ''}"); return {"title": "t", "questions": [], "subtasks": []}
+        lead = {"proposals": [{"n": 2, "answer": "Postgres", "evidence": "e", "confidence": "high"}]}
+        with self.agents(lead), mock.patch.object(self.forge, "ledger_record", mock.Mock()), mock.patch.object(self.forge, "decisions_context", lambda *a: ""), \
+                mock.patch.object(self.forge, "run_planner", planner):
+            out, stopped = self.tolerant(self.forge.plan_answer, self.c, "7", True)
+        self.assertTrue(seen and PLANNER_ANSWER in seen[0] and "Postgres" in seen[0], f"{seen} {stopped} {out}")
+        seen2, _, _ = self.revise()   # sent with the tech lead's answers: not again
+        self.assertEqual(seen2, [])
+
     def test_plan_revise_with_nothing_to_send_and_no_feedback_says_why(self):
         self.store_plan()
         seen, out, stopped = self.revise()

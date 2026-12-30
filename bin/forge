@@ -1803,6 +1803,12 @@ def refine_answer(c, key, auto=False):
     print_left(key, left, props, "refine")
     return not left
 
+def owner_answers(plan):
+    """Your direct answers to the planner (forge plan answer KEY N "..."), as feedback for the next planner run. The plan that run
+    writes does not keep them, so each is sent once."""
+    mine = plan.get("_owner_answers", [])
+    return "Answers to your questions:\n" + "\n".join(f"{a['n']}. {a['answer']}" for a in mine) if mine else ""
+
 def plan_answer(c, key, auto=False):
     plan = read_plan(c, key); qs = plan.get("questions") or []
     if not qs: print("no open planner questions"); return True
@@ -1813,7 +1819,8 @@ def plan_answer(c, key, auto=False):
     left += [(n, q.get("question")) for q in qs for n in [q.get("n")] if n in {a for a, _ in answers} - {a for a, _ in posted}]
     answers = posted
     if answers:
-        fb = "Answers to your questions:\n" + "\n".join(f"{n}. {a}" for n, a in answers)
+        mine = owner_answers(plan)   # answers you gave directly ride along, or a re-plan here would drop them
+        fb = "Answers to your questions:\n" + "\n".join(f"{n}. {a}" for n, a in answers) + ("\n\n" + mine if mine else "")
         plan = run_planner(c, ticket, plan, fb, repo=rpath); plan["_repo"] = read_plan(c, key).get("_repo")
         d = write_plan(c, key, plan, Path(read_plan(c, key)["_ticket"])); _plan_report(key, plan, d)
     print_left(key, left, props, "plan")
@@ -2242,12 +2249,11 @@ def cmd_plan(args):
     if sub == "revise":
         key, fb = args[1], (args[2] if len(args) > 2 else "")
         prev = read_plan(c, key)
-        unsent = [a for a in prev.get("_owner_answers", []) if not a.get("_sent")]   # your direct answers (forge plan answer KEY N "..."), sent once
-        if unsent: fb = (fb + "\n\n" if fb else "") + "Answers to your questions:\n" + "\n".join(f"{a['n']}. {a['answer']}" for a in unsent)
+        mine = owner_answers(prev)
+        if mine: fb = (fb + "\n\n" if fb else "") + mine
         if not fb: die(f"nothing to revise {key} with: give feedback (forge plan revise {key} \"...\") or answer a planner question first (forge plan answer {key} N \"...\")")
         plan = run_planner(c, Path(prev["_ticket"]).read_text() + kept_comments(c, key), prev, fb, repo=repos(c).get(prev.get("_repo")))
         plan["_repo"] = prev.get("_repo")
-        plan["_owner_answers"] = [dict(a, _sent=a.get("_sent") or now()) for a in prev.get("_owner_answers", [])]
         d = write_plan(c, key, plan, prev["_ticket"]); print(f"revised -> {d/'plan.md'}"); _plan_report(key, plan, d); return
     if sub == "extend":
         # A defect found after merge (typically by an owner-run live test): the planner adds subtasks to an approved plan; nothing existing is re-run.
