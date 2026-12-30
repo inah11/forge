@@ -37,7 +37,7 @@ While the loop runs: `forge status` ends with a `next:` line. Do what it says. T
 
 | state | meaning | you do |
 |---|---|---|
-| needs_human | tech lead reviewed, waiting for you | `forge review --open`; at its prompt: `m` merge, `p` PR only, `c` commit only, `r` reject (asks tag + reason), `d` diff, `n` next, `q` quit |
+| needs_human | tech lead reviewed, waiting for you | `forge review --open`; at its prompt: `m` merge, `p` PR only, `c` commit and push (no PR; `forge approve <id> --merge` later), `r` reject (asks tag + reason), `d` diff, `n` next, `q` quit |
 | owner | a step only you can do (device, paid vendor, secret) | `forge owner run <id>`: checks the script against the repo and offers amendments, runs it, judges the JUnit evidence, approves on green (tasks that depend on it start then; if its code is in your own PR, mark it with `forge approve <id> --pr-url https://github.com/OWNER/REPO/pull/N` instead and they wait until that PR is merged); on red says why each test did not run, who got the media buttons and whether the app even had a MediaSession, and gives `--from N` to rerun only the device leg. Hand a code defect back with `forge plan extend KEY "..." --defect-in <subtask> --evidence tasks/<id>/evidence/logcat-final.txt --evidence tasks/<id>/evidence/media_session-final.txt` |
 | withdrawn | an owner step whose criterion moved to a later ticket | nothing; set by `forge ticket close KEY --superseded-by NEW --reason "..."` |
 | failed, note `worker: wrong repo / already done / blocked / needs decision` | the worker stopped without a diff and said why | `forge why <id>` prints the reason and the command; wrong-repo cases forge moves by itself |
@@ -49,7 +49,7 @@ forge approve 3--app-room-database --merge
 ```
 Commits as you, pushes, opens the PR, squash-merges, deletes the branch, pulls main.
 
-A task that depends on another starts only when that one is **merged** (`forge status` notes `after api (PR not merged)`). The loop checks the PR itself. If you merged some other way and forge does not notice: `forge approve <id> --merged`. A dependency in **another repo** must also be in your checkout of that repo, which the worker reads: until it is, the row says `after api (not pulled)` and `forge status` and the loop print the `git -C <path> pull --ff-only origin main` to run.
+A task that depends on another starts only when that one is **merged** (`forge status` notes `after api (PR not merged)`). The loop checks the PR itself. A task committed with no PR (`forge status` notes `committed, no PR`): `forge approve <id> --merge` (or `--pr` to open it only). If you merged some other way and forge does not notice: `forge approve <id> --merged`. A dependency in **another repo** must also be in your checkout of that repo, which the worker reads: until it is, the row says `after api (not pulled)` and `forge status` and the loop print the `git -C <path> pull --ff-only origin main` to run.
 
 Approve commits only what the saved diff showed. If the worktree changed since (your own edit too), it refuses: `forge review <id> --refresh` shows the diff as it is now, then approve. The tech lead does not look again.
 

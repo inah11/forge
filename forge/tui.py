@@ -106,6 +106,8 @@ def next_step(snap):
     if unmerged:
         dep = next(d for d, why in unmerged[0]["after"] if why == "not merged")
         on = next((t for t in tasks if t["id"] == dep), None); link = on["pr"] if on and PR_LINK.fullmatch(on["pr"]) else "<PR>"
+        if on and not on["pr"] and on.get("publishable") and safe_id(on["id"]):   # committed, no PR yet (issue 100): forge opens and merges it
+            return step(f"forge approve {name(on)} --merge", f"no PR yet; {plural(len(unmerged), 'queued task')} " + ("waits" if len(unmerged) == 1 else "wait") + " for it (--pr opens it only)", t=on)
         return step(f"gh pr view --web {link}", f"merge this PR; {plural(len(unmerged), 'queued task')} " + ("waits" if len(unmerged) == 1 else "wait"), t=on)
     behind = [t for t in queued if any(why == "not pulled" for _, why in t["after"])]
     if behind: return step("forge status", f"pull the checkout it names; {plural(len(behind), 'queued task')} " + ("waits" if len(behind) == 1 else "wait") + " for it", t=behind[0])
