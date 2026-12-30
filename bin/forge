@@ -1375,7 +1375,10 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
             if sent is False: die(f"the tracker refused the closing comment (error above); {key} is NOT marked closed and nothing else was changed on the tracker. It may have gone through anyway (a timeout, say): check the ticket, then {retry}")
             if sent: closing_note(key, comment_posted=now())
             else: print(f"this tracker has no comment command: the closing comment was not posted on {key}")
-        if jira_transition(c, key, "done") is False: die(f"the closing comment is on {key}, but the state change failed (error above); {key} is NOT marked closed. Retry: {retry} (the comment is not posted again)")
+        if jira_transition(c, key, "done") is False:   # a workflow can refuse Done from where the ticket is: you may have moved it by hand
+            try: by_hand = input(f"\nthe state change failed (error above). Is {key} already {tracker(c)['states']['done']} on the tracker (you moved it by hand)? [y/N] ").strip().lower() in ("y", "yes")
+            except EOFError: by_hand = False
+            if not by_hand: die(f"the closing comment is on {key}, but the state change failed; {key} is NOT marked closed. Move it by hand and close again, or Retry: {retry} (the comment is not posted again)")
     (tickets_dir() / f"{key}.closed").write_text(now()); closing_path(key).unlink(missing_ok=True); print(f"closed {key}")
 
 def cmd_ticket(args):
