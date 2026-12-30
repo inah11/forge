@@ -94,7 +94,7 @@ class JiraCloseTest(CloseCase):
 
     def test_a_refused_state_change_keeps_the_comment_recorded_and_marks_nothing(self):
         self.transition_rc = 1
-        out, stopped = self.close("y")
+        out, stopped = self.close("y", "n")   # the second answer: is it already Done by hand?
         self.assertTrue(stopped, out)
         self.assertFalse(self.closed())
         self.assertIn("comment_posted", self.progress())
@@ -103,7 +103,7 @@ class JiraCloseTest(CloseCase):
 
     def test_the_retry_posts_the_comment_once_and_retries_the_state_change(self):
         self.transition_rc = 1
-        self.close("y")
+        self.close("y", "n")
         self.transition_rc = 0
         out, stopped = self.close("y")
         self.assertFalse(stopped, out)
@@ -111,6 +111,21 @@ class JiraCloseTest(CloseCase):
         self.assertEqual(len(self.sent("jt ")), 2, self.jira)
         self.assertTrue(self.closed())
         self.assertFalse(self.marker("7.closing.json").exists())
+
+    def test_a_ticket_moved_to_done_by_hand_can_be_marked_closed_when_the_move_keeps_failing(self):
+        self.transition_rc = 1   # the workflow refuses Done from the state the ticket is in
+        out, stopped = self.close("y", "y")
+        self.assertFalse(stopped, out)
+        self.assertIn("FAILED", out); self.assertEqual(len(self.sent("jt ")), 1)   # tried once, then trusted you
+        self.assertTrue(self.closed())
+        self.assertFalse(self.marker("7.closing.json").exists())
+        self.assertEqual(len(self.sent("jc ")), 1)
+
+    def test_no_answer_to_that_question_marks_nothing(self):
+        self.transition_rc = 1
+        out, stopped = self.close("y", EOFError())
+        self.assertTrue(stopped, out)
+        self.assertFalse(self.closed()); self.assertIn("comment_posted", self.progress())
 
     def test_a_good_close_posts_one_comment_and_moves_the_ticket(self):
         out, stopped = self.close("y")
