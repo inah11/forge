@@ -77,7 +77,8 @@ class PublishACommittedTaskTest(PublishCase):
         self.tick(); self.assertEqual(self.started, [])
         out, stopped = self.approve("--merge")
         self.assertIsNone(stopped, out)
-        self.assertTrue(self.on_origin()); self.assertEqual(len(self.calls("gh pr create")), 1); self.assertEqual(len(self.calls("gh pr merge")), 1)
+        self.assertEqual(len(self.calls("gh pr create")), 1); self.assertEqual(len(self.calls("gh pr merge")), 1)   # a PR needs the branch pushed
+        self.assertFalse(self.on_origin())   # and a merged one's remote branch is deleted, as at the first approve
         self.assertEqual((self.state()["pr_url"], self.state()["merged"]), (PR, True))
         self.tick(); self.assertEqual(self.started, ["7--web"])
 
@@ -168,6 +169,15 @@ class RefusalsTest(PublishCase):
         self.task("7", "api", "queued")
         out, stopped = self.approve("--merge")
         self.assertIn("not awaiting approval", stopped)
+
+
+class GhMissingAtTheFirstApproveTest(PublishCase):
+    def test_it_says_no_pr_was_opened_instead_of_saying_nothing(self):
+        self.committed(); self.have_gh = False
+        st = self.state(); st["state"] = "needs_human"
+        text, pushed, pr_url, merged = self.forge.publish(self.c, ID, st, self.wt, "s", "b", ["--pr"])
+        self.assertTrue(pushed); self.assertIsNone(pr_url)
+        self.assertIn("gh not found", text); self.assertIn("no PR opened", text)
 
 
 class ForgeSaysWhatToDoTest(PublishCase):
