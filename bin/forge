@@ -1218,9 +1218,32 @@ def kept_comments(c, key):
 def jira_transition(c, key, state_name):
     state = tracker(c).get("states", {}).get(state_name)
     cmd = jira_cmd(c, "transition", key=key, state=state) if state else None
-    if not cmd: return
+    if not cmd: return None
     r = sh(cmd, check=False)
     print(f"tracker: {key} -> {state}" + ("" if r.returncode == 0 else f" FAILED: {tracker_said(r.stderr)}"))
+    return r.returncode == 0
+
+def post_or_say(c, key, body, what):
+    """jira_comment, and when the tracker refuses it say what is missing on the ticket and the text to post by hand (issue 24). Returns what jira_comment did."""
+    sent = jira_comment(c, key, body)
+    if sent is False: print(f"!! {what} is NOT on {key}. Post it yourself:\n{reveal(redact(c, mask_secrets(body)))}")
+    return sent
+
+def move_or_say(c, key, state_name):
+    """jira_transition, and when the tracker refuses it say which state to set by hand (issue 24)."""
+    moved = jira_transition(c, key, state_name)
+    if moved is False: print(f"!! {key} was NOT moved to {tracker(c).get('states', {}).get(state_name, state_name)}. Set it yourself on the tracker.")
+    return moved
+
+def closing_path(key): return tickets_dir() / f"{key}.closing.json"
+
+def closing_state(key):
+    """What an earlier, stopped `forge ticket close KEY` already did on the tracker side (audit_pr, comment_posted), so a retry does not repeat it."""
+    try: d = json.loads(closing_path(key).read_text())
+    except (OSError, ValueError): return {}
+    return d if isinstance(d, dict) else {}
+
+def closing_note(key, **done): closing_path(key).write_text(json.dumps({**closing_state(key), **done}))
 
 def tickets_dir():
     """tickets/, made as needed: a fresh clone has none, and it must exist before anything is changed on the tracker."""
@@ -1329,21 +1352,34 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
         print("writing the audit log into the repo…", flush=True)
         apr = write_audit(c, key, rpath, retry=retry, on_yes=approve,
                           show=(f"closing comment for {key} (the audit PR link is added)", redact(c, closing(prs))))
-        if apr: prs.append(apr)
+        if apr: closing_note(key, audit_pr=apr)
+    if closing_state(key).get("audit_pr"): prs.append(closing_state(key)["audit_pr"])   # also when this run skipped the audit because an earlier one published it
     body = closing(prs)
     print(f"\nclosing comment:\n{reveal(redact(c, body))}")
     if not reviewed:   # no files were shown (audit off, already committed, or unchanged): the comment still needs a yes
         if hidden_parts(redact(c, body)): print("!! the comment holds hidden content, marked above")
-        try: ok = input(f"\npost this comment and close {key}? [y/N] ").strip().lower() in ("y", "yes")
+        already = closing_state(key).get("comment_posted")
+        try: ok = input(f"\nclose {key} on the tracker (the closing comment is already posted)? [y/N] " if already else f"\npost this comment and close {key}? [y/N] ").strip().lower() in ("y", "yes")
         except EOFError: ok = False
         if not ok: die(f"not closed: nothing was posted or withdrawn. The issue is still open: {retry}")
         on_yes()
     if tracker(c).get("kind") == "github":
         r = sh(gh_prefix(c) + f"gh issue close {shlex.quote(key)} -R {shlex.quote(tracker(c)['repo'])} --comment {shlex.quote(redact(c, body))}", check=False)
+        if r.returncode != 0: die(f"the tracker did not close {key}: {tracker_said(r.stderr or r.stdout)}. {key} is NOT marked closed. It may have gone through anyway (a timeout, say): check the issue, then {retry}")
         print(tracker_said(r.stdout or r.stderr, None))
     else:
-        jira_comment(c, key, body); jira_transition(c, key, "done") if tracker(c).get("states", {}).get("done") else None
-    (tickets_dir() / f"{key}.closed").write_text(now()); print(f"closed {key}")
+        posted = closing_state(key).get("comment_posted")
+        if posted: print(f"closing comment already posted on {posted}")
+        else:
+            sent = jira_comment(c, key, body)
+            if sent is False: die(f"the tracker refused the closing comment (error above); {key} is NOT marked closed and nothing else was changed on the tracker. It may have gone through anyway (a timeout, say): check the ticket, then {retry}")
+            if sent: closing_note(key, comment_posted=now())
+            else: print(f"this tracker has no comment command: the closing comment was not posted on {key}")
+        if jira_transition(c, key, "done") is False:   # a workflow can refuse Done from where the ticket is: you may have moved it by hand
+            try: by_hand = input(f"\nthe state change failed (error above). Is {key} already {tracker(c)['states']['done']} on the tracker (you moved it by hand)? [y/N] ").strip().lower() in ("y", "yes")
+            except EOFError: by_hand = False
+            if not by_hand: die(f"the closing comment is on {key}, but the state change failed; {key} is NOT marked closed. Move it by hand and close again, or Retry: {retry} (the comment is not posted again)")
+    (tickets_dir() / f"{key}.closed").write_text(now()); closing_path(key).unlink(missing_ok=True); print(f"closed {key}")
 
 def cmd_ticket(args):
     if not args: die("usage: forge ticket COS-123 | close KEY")
@@ -2348,8 +2384,8 @@ def cmd_plan(args):
             ids.append(tid)
         plan["_status"] = "approved"; write_plan(c, key, plan, plan["_ticket"])
         if jira_key(key):
-            jira_transition(c, key, "in_progress")
-            jira_comment(c, key, "Plan approved. Subtasks: " + ", ".join(st["id"] for st in plan["subtasks"]))
+            move_or_say(c, key, "in_progress")
+            post_or_say(c, key, "Plan approved. Subtasks: " + ", ".join(st["id"] for st in plan["subtasks"]), "the 'Plan approved' comment")
         print(f"approved {key}: {len(ids)} task(s) queued")
         print("next: forge status (check the repo column), then forge loop if it is not already running")
         for t in ids:
@@ -3513,7 +3549,7 @@ def cmd_owner(args):
     key = spec.get("jira")
     if ok:
         set_state(tid, "approved", committed=now(), owner_run=now())
-        if key and "--no-post" not in args: jira_comment(c, key, f"{spec['id']}: owner run PASS\n" + "\n".join(f"- {ac}: pass — {d}" for ac, _, d in results))
+        if key and "--no-post" not in args: post_or_say(c, key, f"{spec['id']}: owner run PASS\n" + "\n".join(f"- {ac}: pass — {d}" for ac, _, d in results), "the owner-run PASS comment")
         print(f"\n{tid} approved on evidence (tasks/{tid}/owner-run.md, evidence/)")
         return
     print(f"\n{tid} stays owner; nothing approved.")
@@ -4108,7 +4144,7 @@ def publish_committed(c, tid, st, spec, args):
     text, pushed, pr_url, merged = publish(c, tid, st, cwd, subject, body, args, pr_url)
     if not pushed: die(f"{tid}:{text.lstrip(chr(10))}")
     set_state(tid, "approved", pr_url=pr_url, merged=merged); print(f"{branch}{text}")
-    if spec.get("jira") and pr_url: jira_comment(c, spec["jira"], f"{spec['id']}: {pr_url}")
+    if spec.get("jira") and pr_url: post_or_say(c, spec["jira"], f"{spec['id']}: {pr_url}", "the PR link comment")
 
 def cmd_approve(args):
     if not args: die("usage: forge approve <id> [-m msg] [--pr | --merge] | forge approve <id> --merged | forge approve <owner step id> --pr-url URL")
@@ -4170,11 +4206,11 @@ def cmd_approve(args):
     key = spec.get("jira")
     if key:
         link = next((l for l in out.splitlines() if l.startswith("http")), st["branch"])
-        jira_comment(c, key, f"{spec['id']}: {link}")
+        post_or_say(c, key, f"{spec['id']}: {link}", "the PR link comment")
         siblings = [s2 for t2, s2, st2 in all_tasks() if s2.get("jira") == key]
         if siblings and all((load(t2, "state.json") or {}).get("state") == "approved" for t2, s2, _ in all_tasks() if s2.get("jira") == key):
-            jira_transition(c, key, "in_review")
-            jira_comment(c, key, "All subtasks committed and pushed; ready for review.")
+            move_or_say(c, key, "in_review")
+            post_or_say(c, key, "All subtasks committed and pushed; ready for review.", "the 'ready for review' comment")
 
 REJECT_TAGS = {"defect": "the code is wrong; counts as a false accept if the reviewer had approved it",
                "spec": "the plan or ticket changed; not a reviewer miss",
@@ -4329,7 +4365,7 @@ Sends the task back. defect = code wrong (false accept if the tech lead had appr
 --repo NAME moves the task to another mapped repo (its files turned out to live there): the old worktree and branch are dropped and it starts fresh in the new repo.""",
   "ticket": """forge ticket KEY | close KEY
 ticket KEY     fetch the issue (title, body, comments) into tickets/KEY.md
-close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the tests of every repo the subtasks live in on origin's main (all must be green), closes the issue with the PR list. Nothing else closes issues.
+close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the tests of every repo the subtasks live in on origin's main (all must be green), closes the issue with the PR list. Nothing else closes issues. The ticket is marked closed only once the tracker accepted the close; if it refused, close stops, names the retry, and the retry does not repeat the closing comment.
 close KEY --superseded-by NEW --reason "..."
                same, but owner steps still open (no PR) are withdrawn: their acceptance criterion moved to issue NEW. The audit and the closing comment record the reason. Worker subtasks must still be approved.""",
   "clean": "forge clean <id> | --done\nRemoves worktrees (and branches if not approved). --done cleans every approved task. Safe after a merge.",
