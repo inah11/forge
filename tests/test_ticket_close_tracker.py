@@ -15,6 +15,7 @@ from unittest import mock
 
 import test_attack_approve as approve_tests
 import test_attack_audit as audit_tests
+import test_attack_links as link_tests
 import test_plan_decisions as plan_tests
 import test_publish_committed as publish_tests
 
@@ -202,10 +203,23 @@ class FirstApproveCommentsTest(approve_tests.ApproveCase):
         with mock.patch.object(f, "jira_comment", lambda c, k, t: False), mock.patch.object(f, "jira_transition", lambda c, k, s: False), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             f.cmd_approve([self.tid, "-m", "m"])
-        self.assertIn("NOT on 7", out.getvalue())
-        self.assertIn("ready for review", out.getvalue())
+        self.assertIn("the PR link comment is NOT on 7", out.getvalue())
+        self.assertIn("the 'ready for review' comment is NOT on 7", out.getvalue())
         self.assertRegex(out.getvalue(), r"NOT moved.*in_review|in_review.*NOT moved")
         self.assertEqual(self.state()["state"], "approved")
+
+
+class OwnerRunCommentTest(link_tests.LinkCase):
+    def test_a_refused_owner_run_pass_comment_is_said(self):
+        f = self.forge; tid = "7--api"
+        f.save(tid, "spec.json", {"id": tid, "jira": "7", "owner_run": {"steps": [{"run": "true"}], "evidence": [], "checks": []}})
+        f.save(tid, "state.json", {"state": "owner"})
+        out = io.StringIO()
+        with mock.patch.object(f, "check_identity", mock.Mock()), mock.patch.object(f, "jira_comment", lambda c, k, t: False), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(SystemExit):
+            f.cmd_owner(["run", tid])
+        self.assertEqual(f.load(tid, "state.json")["state"], "approved", out.getvalue())
+        self.assertIn("the owner-run PASS comment is NOT on 7", out.getvalue())
 
 
 if __name__ == "__main__":
