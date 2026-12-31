@@ -4298,7 +4298,6 @@ def cmd_why(args):
     if not args: die("usage: forge why <id>")
     c = cfg(); tid = args[0]; st = load(tid, "state.json") or die(f"no task {tid}"); spec = load(tid, "spec.json")
     summary = (task_dir(tid) / "summary.md").read_text() if (task_dir(tid) / "summary.md").exists() else ""
-    if finished(st): summary = ""   # an earlier round's: this round's is in the worktree, read below
     print(f"{tid}: {st.get('state')} in {spec.get('repo')}; reason: {squeezed(st.get('reason') or '-')}")
     done = finished(st)
     if done: print(f"{NOT_REAPED}: {reap_hint()}")

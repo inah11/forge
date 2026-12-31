@@ -78,6 +78,10 @@ class Status(Unreaped):
         nxt = next(l for l in self.status().splitlines() if l.startswith("next:"))
         self.assertIn("loop", nxt); self.assertNotIn("forge run", nxt)   # a second tick beside the loop could reap twice
 
+    def test_a_loop_that_never_ran_is_not_a_stopped_loop(self):   # no loop.version: cron may run forge run
+        self.add(); out = self.status()
+        self.assertNotIn("loop: not running", out); self.assertIn("forge run", out)
+
     def test_status_reaps_nothing(self):   # AC5
         self.add(); before = self.files(); self.status(); self.assertEqual(self.files(), before)
 
@@ -87,6 +91,12 @@ class Why(Unreaped):
         self.add(); out = self.why()
         self.assertIn("finished, not reaped yet", out); self.assertIn("not reviewed yet", out)
         self.assertIn("blocked: cannot reach the database", out); self.assertIn("the migration, because the sandbox has no network", out)
+
+    def test_why_names_what_reaps_it(self):   # AC4
+        self.add(); self.loop(alive=False); out = self.why()
+        self.assertIn("forge run reviews it", out)
+        self.loop(alive=True); out = self.why()
+        self.assertIn("the loop reviews it on its next tick", out); self.assertNotIn("forge run", out)
 
     def test_why_does_not_show_an_earlier_rounds_summary_as_this_ones(self):
         self.add(); (self.forge.task_dir("7--a") / "summary.md").write_text("OLD ROUND TEXT\n")
