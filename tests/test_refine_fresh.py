@@ -103,6 +103,31 @@ class TheCacheHoldsWhatWasPostedTest(FreshCase):
         self.assertFalse(self.forge.load_refine(self.c, "7")["questions"][0].get("_answered"))
 
 
+    def test_the_tech_leads_confirmed_answers_are_in_the_cache_too(self):
+        self.store_refinement(dict(QUESTION))
+        with self.agents(LEAD), mock.patch.object(self.forge, "ledger_record", mock.Mock()), mock.patch.object(self.forge, "decisions_context", lambda *a: ""):
+            out, stopped = self.run_cmd(self.forge.refine_answer, self.c, "7", True)
+        self.assertIsNone(stopped, out)
+        self.assertIn(ANSWER, self.cache())
+
+    def test_after_a_failed_re_read_the_next_refine_reads_again(self):
+        self.refine(NOT_READY)   # this run read the ticket
+        self.tracker_down = True
+        self.answer()            # posted; the re-read failed
+        self.tracker_down = False
+        self.inputs.clear()
+        out, stopped = self.refine()
+        self.assertIsNone(stopped, out)
+        self.assertIn(ANSWER, self.inputs[-1])
+
+    def test_a_tracker_with_no_view_command_says_nothing_about_re_reading(self):
+        self.c["tracker"] = {"kind": "none"}
+        self.store_refinement(dict(QUESTION))
+        out, stopped = self.answer()
+        self.assertIsNone(stopped, out)
+        self.assertNotIn("re-reading", out)
+
+
 class RefineReadsTheTicketFirstTest(FreshCase):
     def test_ac3_a_comment_someone_else_wrote_reaches_the_refiner(self):
         self.comments.append(OTHER)
@@ -139,6 +164,12 @@ class OutOfDateVerdictTest(FreshCase):
         self.refine(NOT_READY)
         self.answer()
         self.assertIn("out of date", self.show())
+
+    def test_ac5_an_answer_alone_marks_it_even_when_the_re_read_failed(self):
+        self.refine(NOT_READY)
+        self.tracker_down = True
+        self.answer()   # posted, cache unchanged
+        self.assertIn("an answer was posted after it", self.show())
 
     def test_ac5_show_marks_a_verdict_older_than_a_re_read_of_the_ticket(self):
         self.refine(NOT_READY)
