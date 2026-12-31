@@ -50,6 +50,18 @@ class MainThatStaysBehindTest(BehindCase):
         self.assertTrue(self.no_audit_branch())
         self.assertFalse((self.tmp / "tickets" / "7.closed").exists())
 
+    def test_your_own_uncommitted_edit_is_not_called_a_file_to_remove(self):
+        other = self.tmp / "other2"
+        self.git("clone", "-q", str(self.origin), str(other), cwd=self.tmp)
+        for k, v in (("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")): self.git("config", k, v, cwd=other)
+        (other / "README.md").write_text("changed on origin\n"); self.git("commit", "-q", "-am", "readme", cwd=other); self.git("push", "-q", cwd=other)
+        (self.repo / "README.md").write_text("my edit, not committed\n")   # git refuses the pull to protect it
+        out, stopped = self.close("y")
+        self.assertTrue(stopped, out)
+        self.assertIn("stash", out)
+        self.assertNotIn("remove the files", out)
+        self.assertEqual((self.repo / "README.md").read_text(), "my edit, not committed\n")
+
     def test_the_pull_error_cannot_fake_a_line(self):
         self.audit_on_origin(); self.leftover()
         out, stopped = self.close("y")
