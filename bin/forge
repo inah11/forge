@@ -4354,6 +4354,7 @@ Advance one ticket from issue to an approvable plan, stopping only where you mus
   2. refiner (sonnet) checks it is ready; questions go to the tech lead (opus), who drafts answers
   3. you walk the answers: Enter accepts, type to override, h leaves it for you, q stops; accepted answers are posted on the issue
   4. re-refines with the answers; accepts when READY; plans (opus) in the repo the ticket names; walks you through planner questions the same way
+If the answers posted in the last round come after the last verdict, it says the verdict predates them and names forge refine KEY.
 Ends at: forge plan approve KEY. --auto accepts tech-lead answers of medium or high confidence without asking.
 Stops early with a line saying what to do; follow it.""",
   "plan": """forge plan KEY [--repo NAME] | show | answer | revise KEY "fb" | extend KEY "defect" [--defect-in a,b] | approve | withdraw | list
@@ -4366,12 +4367,13 @@ approve KEY    stops while the planner's questions were ignored as malformed (re
 withdraw KEY   undo approve: stops any running worker, removes worktrees and the tasks; plan is a draft again
 Nothing runs until approve.""",
   "refine": """forge refine KEY | show | post | accept | answer KEY [--auto]
-refine KEY     refiner re-reads the ticket and says READY or NOT_READY with questions (reporter = you; tech-lead = sourced by the tech lead)
+refine KEY     reads the ticket from the tracker (a failed read stops it; tickets/KEY.md is overwritten), then the refiner says READY or NOT_READY with questions (reporter = you; tech-lead = sourced by the tech lead)
 answer KEY     tech lead drafts answers; you confirm (Enter accept, type your own, h keep for later, q stop); posted on the issue (no comment command: kept in plans/KEY/comments.md for the agents)
-answer KEY N "text"   answer question N yourself; posted and marked, no agents run. Use it for the ones you kept with h.
+answer KEY N "text"   answer question N yourself; posted and marked, no agents run. Use it for the ones you kept with h. After posting, the ticket is read again, so the next refine sees the answer.
 post KEY       posts the reporter/platform questions as one comment (asks first; a question with hidden content is held back), then walks the refiner's proposed ticket edits: a diff of exactly what would be written against the current title or description, hidden characters and HTML comments shown; an edit that adds hidden content is never offered; the rest are applied only on y
 accept KEY     mark READY so plan can run (forge next does this itself)
 Comments headed "Answers to refinement questions" count as part of the description on the next run.
+show KEY       prints the verdict; it starts with `!! this verdict is out of date` when an answer was posted, or the ticket was read again, after the refiner ran.
 The refiner may run only the tracker read command (gh issue view <key> [--comments] -R <repo>, or the twg view equivalent); the guard refuses anything else, so it can never write to the tracker itself.""",
   "loop": """forge loop [--every 120]
 The loop loads forge's code once, at start: after installing a new forge, Ctrl-C it and start it again (forge version and forge status say when the running loop is older than the installed one).
