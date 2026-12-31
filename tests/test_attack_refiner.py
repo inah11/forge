@@ -77,6 +77,7 @@ class RefinerAttackTest(unittest.TestCase):
     def refine(self, key):
         """Run `forge refine KEY` on the planted ticket; return (allowed tools, env, prompt body) handed to claude."""
         (self.tmp / "tickets" / f"{key}.md").write_text(f"# {key}\n\n{PLANTED}")
+        self.forge.READ_NOW.add(key)   # the planted ticket is what forge just read: refine does not read the tracker again (issue 103)
         with contextlib.redirect_stdout(io.StringIO()):
             self.forge.cmd_refine([key])
         self.model.assert_called_once()

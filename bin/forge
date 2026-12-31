@@ -1397,8 +1397,27 @@ def cmd_ticket(args):
     key = args[0]
     txt = jira_read(c, key)
     ticket_path(key).write_text(f"# {key}\n\n{txt}")
+    READ_NOW.add(key)
     print(f"-> {ticket_path(key)}  ({len(txt.splitlines())} lines)")
     return txt
+
+READ_NOW = set()   # tickets this forge command has read from the tracker and nothing has been posted on since: refine does not read them twice (issue 103)
+
+def reread_after_post(c, key):
+    """The answers just posted are in tickets/KEY.md when this returns, so the next refine judges them. The post already happened: a read that
+    fails is said, not fatal."""
+    READ_NOW.discard(key)
+    if not tracker(c).get("view"): return
+    try: cmd_ticket([key])
+    except SystemExit: print(f"answer posted; re-reading {key} failed (error above); forge refine {key} reads it again")
+
+def refine_stale(c, key, r):
+    """Why a stored verdict is out of date, or None, from what forge knows (no tracker call): an answer was posted after it (a fresh refiner run
+    starts with no answered questions), or tickets/KEY.md changed after the run read it."""
+    if any(q.get("_answered") for q in r.get("questions", [])): return "an answer was posted after it"
+    tp = ticket_path(key)
+    if r.get("_ticket_read") is not None and tp.exists() and tp.stat().st_mtime > r["_ticket_read"]: return "the ticket was read again after it"
+    return None
 
 # ---------------------------------------------------------------- refine
 
@@ -1651,7 +1670,10 @@ def cmd_refine(args):
         refine_answer(c, args[1], "--auto" in args); return
     if sub in ("show", "post", "accept"):
         key = args[1]; r = load_refine(c, key) or die(f"no refinement for {key}; run `forge refine {key}` first")
-        if sub == "show": print(render_refine_md(key, r)); return
+        if sub == "show":
+            stale = refine_stale(c, key, r)
+            if stale: print(f"!! this verdict is out of date: {stale}. forge refine {key} judges the ticket again\n")
+            print(render_refine_md(key, r)); return
         if sub == "accept":
             r["_accepted"] = True; r["_accepted_at"] = now(); save_refine(c, key, r); print(f"{key} accepted as READY"); return
         if sub == "post":
@@ -1682,6 +1704,7 @@ def cmd_refine(args):
             return
     key = sub
     tp = ticket_path(key)
+    if tracker(c).get("view") and key not in READ_NOW: cmd_ticket([key])   # the tracker's copy, answers included; a failed read stops here, never the old cache (issue 103)
     ticket = tp.read_text() if tp.exists() else cmd_ticket([key])
     read = tracker_read(c)
     allowed = ["Read", "Glob", "Grep", "LS"] + ([f"Bash({read[0]}:*)"] if read else [])
@@ -1705,6 +1728,7 @@ def cmd_refine(args):
     clean_questions(r, fresh=True)
     prev = load_refine(c, key) or {}
     r["_accepted"] = False; r["_runs"] = prev.get("_runs", 0) + 1; r["_updated"] = now()
+    r["_ticket_read"] = tp.stat().st_mtime if tp.exists() else None
     save_refine(c, key, r)
     print(render_refine_md(key, r))
     nxt = (f"forge refine answer {key}   (tech lead drafts, you confirm)" if r.get("questions") else
@@ -1817,6 +1841,7 @@ def direct_answer(c, key, n, text, kind):
         q = next((q for q in r.get("questions", []) if str(q.get("n")) == str(n)), None) or die(f"no question {n} in {key}'s refinement")
         if not post_answers(c, key, [(n, text)], "Answer to refinement question (owner):"): die(f"answer to question {n} not posted (reason above); nothing recorded")
         q["_answered"] = now(); q["_owner_answer"] = text; save_refine(c, key, r)
+        reread_after_post(c, key)
         open_ = [q["n"] for q in r.get("questions", []) if not q.get("_answered")]
         print(f"{key}: question {n} answered; open: {open_ or 'none'}" + ("" if open_ else f"\nnext: forge refine {key} (re-reads the answers; expect READY) or forge refine accept {key}"))
     else:
@@ -1841,6 +1866,7 @@ def refine_answer(c, key, auto=False):
     for q in r.get("questions", []):
         if q.get("n") in done: q["_answered"] = now()
     save_refine(c, key, r)
+    if done: reread_after_post(c, key)
     print_left(key, left, props, "refine")
     return not left
 
@@ -1883,9 +1909,12 @@ def cmd_next(args):
         if r.get("verdict") == "READY" and not [q for q in r.get("questions", []) if q["to"] != "tech-lead"]:
             break
         if not refine_answer(c, key, auto): print("stopping: a refinement question needs you"); return
-        if tracker(c).get("view"): cmd_ticket([key])   # with no way to read the ticket again, the answers kept by forge are what the refiner gets
     r = load_refine(c, key)
     if r.get("verdict") != "READY":
+        if refine_stale(c, key, r):   # the answers posted after the last round are not in this verdict (issue 103)
+            print(f"stopping: the last verdict ({r.get('verdict')}) predates the answers posted after it")
+            print(f"next: forge refine {key}   (judges the ticket with those answers)")
+            return
         qs = r.get("questions", [])
         print(f"stopping: still NOT_READY after {rnd+1} round(s); {len(qs)} open question(s), all answered in comments" if qs and all(q.get("_answered") for q in qs) else f"stopping: still NOT_READY after {rnd+1} round(s)")
         print(f"next: forge refine show {key}   (what it still wants)")
