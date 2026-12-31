@@ -1303,7 +1303,7 @@ def close_base_ref(c, key, rpath, retry, writes_here=False):
         behind = count(f"{base}..{ref}") if writes_here else 0   # the pull above could not move it (files in the way, no upstream): the audit would be judged from an old checkout
         if behind:
             die(f"your {base} in {rpath} is {behind} commit(s) behind origin and git pull could not bring it up to date, so nothing was written; not closing {key}: {tracker_said(pull.stderr or pull.stdout, 300)}\n"
-                f"Move or remove the files it names, or set the upstream (git branch -u origin/{base}), then git pull.\nThen {retry}.")
+                f"Do what git says (commit or stash your own changes; move aside untracked files it names), or set the upstream (git branch -u origin/{base}), then git pull.\nThen {retry}.")
     return ref
 
 def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
