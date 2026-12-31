@@ -3687,9 +3687,7 @@ def publish_files(c, rpath, key, branch, rel_files, subject, body, retry=None, s
     fetch_base(c, rp)
     co = sh(["git", "checkout", "-q", "-B", branch, f"origin/{c['base_branch']}"], cwd=rp, check=False)
     if co.returncode != 0:   # files in the way, say: leave the checkout as it was (issue 62)
-        restore_files(rp, rel_files)
-        sh(["git", "checkout", "-q", c["base_branch"]], cwd=rp, check=False)
-        sh(["git", "branch", "-q", "-D", branch], cwd=rp, check=False)
+        restore_files(rp, rel_files)   # a failed checkout -B changes neither the current branch nor the named one
         die(f"could not switch to {branch} from origin/{c['base_branch']}, so nothing was published and the files forge wrote are removed: {tracker_said(co.stderr, 300)}\nFix that, then {retry}.")
     sh(["git", "add", "--"] + rel_files, cwd=rp)
     commit = ["git"] + git_id_flags(c) + ["commit", "-q", "-m", subject, "-m", body] + shlex.split(c.get("signoff_commit_flags", ""))

@@ -32,6 +32,7 @@ class MainThatStaysBehindTest(BehindCase):
         out, stopped = self.close("y")
         self.assertTrue(stopped, out)
         self.assertIn("behind", out); self.assertIn("could not", out)
+        self.assertIn("docs/forge/7/audit.md", out)   # git's own reason is shown
         self.assertIn("forge ticket close 7", out)
         self.assertEqual((self.repo / "docs/forge/7/audit.md").read_text(), "LEFTOVER\n")   # nothing was rendered over it
         self.assertEqual(self.git("status", "--porcelain").strip(), "?? docs/")
