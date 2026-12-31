@@ -1281,15 +1281,16 @@ def close_gate(c, rname, rpath, test_cmd):
         shutil.rmtree(wt, ignore_errors=True)
         sh(["git", "worktree", "prune"], cwd=rpath, check=False)
 
-def close_base_ref(c, key, rpath, retry):
+def close_base_ref(c, key, rpath, retry, writes_here=False):
     """The checks before the tests at ticket close, for one repo: it is on the base branch, origin's copy is fetched, your branch has nothing origin lacks.
-    Returns the ref the tests run on."""
+    Returns the ref the tests run on. writes_here: the audit is written into this checkout, so a main that the pull could not bring up to
+    date stops the close (issue 62); without an audit the tests still run on origin's copy and your main is left alone."""
     cur = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=rpath, check=False).stdout.strip()
     if cur != c["base_branch"]: die(f"{rpath} is on {cur}, not {c['base_branch']}; switch first")
     fetched = fetch_base(c, rpath)
     if fetched.returncode != 0 and sh(["git", "remote", "get-url", "origin"], cwd=rpath, check=False).returncode == 0:
         die(f"git fetch origin {c['base_branch']} failed in {rpath}, so the tests could run on old code; not closing {key}: {' '.join(fetched.stderr.split())[-200:]}\nFix that, then {retry}.")
-    sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))   # your checkout only: the tests run on ref
+    pull = sh(["git", "pull", "-q", "--ff-only"], cwd=rpath, check=False, env=git_env(c))   # your checkout only: the tests run on ref
     ref = base_ref(c, rpath)
     if ref != c["base_branch"]:   # work merged and marked --merged but never pushed would close untested
         base = c["base_branch"]
@@ -1299,6 +1300,10 @@ def close_base_ref(c, key, rpath, retry):
             fix = (f"They have diverged: compare with git log {ref}..{base}. If origin already has the work, keep a copy (git branch {base}-backup) and git reset --keep {ref}; if not, merge it on origin."
                    if count(f"{base}..{ref}") else f"Push them (git push origin {base}) or move them to another branch.")
             die(f"{ahead} commit(s) on your {base} in {rpath} are not on origin, so they would not be tested; not closing {key}.\n{fix}\nThen {retry}.")
+        behind = count(f"{base}..{ref}") if writes_here else 0   # the pull above could not move it (files in the way, no upstream): the audit would be judged from an old checkout
+        if behind:
+            die(f"your {base} in {rpath} is {behind} commit(s) behind origin and git pull could not bring it up to date, so nothing was written; not closing {key}: {tracker_said(pull.stderr or pull.stdout, 300)}\n"
+                f"Do what git says (commit or stash your own changes; move aside untracked files it names), or set the upstream (git branch -u origin/{base}), then git pull.\nThen {retry}.")
     return ref
 
 def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
@@ -1329,7 +1334,7 @@ def _close(c, key, tasks, superseded_by, reason, before, on_yes, retry):
         if info[0] not in [g[0] for g in gate_repos]: gate_repos.append(info)
     if not gate_repos: gate_repos = [repo_for(c, tasks[0][1])]
     several = len(gate_repos) > 1
-    refs = [close_base_ref(c, key, rpath, retry) for _, rpath, _, _ in gate_repos]   # every repo is checked before any tests start
+    refs = [close_base_ref(c, key, rpath, retry, writes_here=bool(c.get("audit", True)) and i == 0) for i, (_, rpath, _, _) in enumerate(gate_repos)]   # every repo is checked before any tests start
     for (rname, rpath, test_cmd, _), ref in zip(gate_repos, refs):
         print(f"running {test_cmd} on {rname} {ref}…", flush=True)
         status, tail = close_gate(c, rname, rpath, test_cmd)
@@ -3680,7 +3685,10 @@ def publish_files(c, rpath, key, branch, rel_files, subject, body, retry=None, s
     review_files(c, rp, rel_files, again, show)
     if on_yes: on_yes()
     fetch_base(c, rp)
-    sh(["git", "checkout", "-q", "-B", branch, f"origin/{c['base_branch']}"], cwd=rp)
+    co = sh(["git", "checkout", "-q", "-B", branch, f"origin/{c['base_branch']}"], cwd=rp, check=False)
+    if co.returncode != 0:   # files in the way, say: leave the checkout as it was (issue 62)
+        restore_files(rp, rel_files)   # a failed checkout -B changes neither the current branch nor the named one
+        die(f"could not switch to {branch} from origin/{c['base_branch']}, so nothing was published and the files forge wrote are removed: {tracker_said(co.stderr, 300)}\nFix that, then {retry}.")
     sh(["git", "add", "--"] + rel_files, cwd=rp)
     commit = ["git"] + git_id_flags(c) + ["commit", "-q", "-m", subject, "-m", body] + shlex.split(c.get("signoff_commit_flags", ""))
     unchanged = sh(["git", "diff", "--cached", "--quiet"], cwd=rp, check=False).returncode == 0
@@ -4365,7 +4373,7 @@ Sends the task back. defect = code wrong (false accept if the tech lead had appr
 --repo NAME moves the task to another mapped repo (its files turned out to live there): the old worktree and branch are dropped and it starts fresh in the new repo.""",
   "ticket": """forge ticket KEY | close KEY
 ticket KEY     fetch the issue (title, body, comments) into tickets/KEY.md
-close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the tests of every repo the subtasks live in on origin's main (all must be green), closes the issue with the PR list. Nothing else closes issues. The ticket is marked closed only once the tracker accepted the close; if it refused, close stops, names the retry, and the retry does not repeat the closing comment.
+close KEY      when every subtask is approved: verifies each is merged (its PR, or its branch when it has none), runs the tests of every repo the subtasks live in on origin's main (all must be green), closes the issue with the PR list. With the audit on it first needs your main brought up to date with origin; if the pull cannot, it stops and says why. Nothing else closes issues. The ticket is marked closed only once the tracker accepted the close; if it refused, close stops, names the retry, and the retry does not repeat the closing comment.
 close KEY --superseded-by NEW --reason "..."
                same, but owner steps still open (no PR) are withdrawn: their acceptance criterion moved to issue NEW. The audit and the closing comment record the reason. Worker subtasks must still be approved.""",
   "clean": "forge clean <id> | --done\nRemoves worktrees (and branches if not approved). --done cleans every approved task. Safe after a merge.",
