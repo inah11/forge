@@ -269,6 +269,7 @@ class AgentSandboxTest(SandboxCase):
             {"result": json.dumps({"verdict": "READY", "summary": "s", "questions": []})}), stderr=""))
         (self.root / "tickets").mkdir(exist_ok=True); (self.root / "logs").mkdir(exist_ok=True)
         (self.root / "tickets" / "7.md").write_text("# 7\n")
+        self.forge.READ_NOW.add("7")   # just read: refine does not read the tracker again (issue 103)
         self.forge.LOGS = self.root / "logs"
         self.c.update({"tracker": {"kind": "github", "repo": "you/app"}, "plans_dir": str(self.tmp / "plans"), "test_cmd": "true"})
         real_run = subprocess.run
