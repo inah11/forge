@@ -24,7 +24,7 @@
   forge rm <id>                   delete a queued/failed/owner task (stops its worker, removes its worktree)
   forge run                       one scheduler tick: reap, review, start workers
   forge loop [--every 120]        run ticks forever (foreground)
-  forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row; closed tickets collapsed unless --all
+  forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row (a finished worker not yet reaped says so); closed tickets collapsed unless --all
   forge tui                       full-screen dashboard of the tasks, what they wait for and what to do next; read-only, ? lists the keys
   forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the diff, summary and review in your editor
   forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself; --pr-url URL: an owner step's own PR)
@@ -4437,7 +4437,7 @@ close KEY --superseded-by NEW --reason "..."
   "finance": "forge finance report [--post]\nNotional API-equivalent spend per role and the outcomes table (false accepts, rework, cost by model tier). Cells with n<10 are not evidence.",
   "add": "forge add \"<goal>\" --issue N --repo NAME [--accept \"<cmd>\"]\nOne task without a planner, default-tier model, tied to issue N and run in repo NAME (required when more than one repo is mapped). For chores, not features. --jira is accepted as an alias of --issue.",
   "version": "forge version\nInstalled version and the version the running loop started with; a loop older than the install needs restarting.",
-  "why": "forge why <id>\nWhy a task is failed or waiting: the worker's NO_CHANGES line or its 'Not done' section, what the guard blocked, and the one command that moves it. Workers that stop without a diff must say why in a form forge can act on: wrong-repo (forge moves the task itself), already-done, blocked, needs-decision.",
+  "why": "forge why <id>\nWhy a task is failed or waiting; for a worker that has finished but is not reaped yet, its own report, marked not reviewed. The worker's NO_CHANGES line or its 'Not done' section, what the guard blocked, and the one command that moves it. Workers that stop without a diff must say why in a form forge can act on: wrong-repo (forge moves the task itself), already-done, blocked, needs-decision.",
   "rm": "forge rm <id>\nDelete a task nothing came out of (queued, failed, owner): stops its worker if running, removes worktree and branch, deletes the task. Approved or needs_human tasks are refused; reject or approve those.",
   "discover": "forge discover <decisions.md> --project NAME | answer NAME\nProduct-team pass over a decisions document: questions first, then backlog, ADRs, tests and costs. Optional; see README.",
   "backlog": "forge backlog render|show|resolve|approve NAME\nResolve walks challenger findings into decisions; approve creates the issues, tickets/ and CLAUDE.md.",
