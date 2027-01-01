@@ -24,7 +24,7 @@
   forge rm <id>                   delete a queued/failed/owner task (stops its worker, removes its worktree)
   forge run                       one scheduler tick: reap, review, start workers
   forge loop [--every 120]        run ticks forever (foreground)
-  forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row; closed tickets collapsed unless --all
+  forge status [--all] [--legend] [--digest]   tasks in plan order with a note per row (a finished worker not yet reaped says so); closed tickets collapsed unless --all
   forge tui                       full-screen dashboard of the tasks, what they wait for and what to do next; read-only, ? lists the keys
   forge review [id] [--open]      next item waiting for you, then a prompt: m merge | p PR | c commit | r reject | d diff | n next | q; --open also opens the diff, summary and review in your editor
   forge approve <id> [-m msg] [--pr]   commit as YOU in the worktree, push, optional PR (--merged: you merged it yourself; --pr-url URL: an owner step's own PR)
@@ -2726,6 +2726,22 @@ def pid_alive(pid):
     r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
 
+NOT_REAPED = "finished, not reaped yet"
+
+def finished(st):
+    """A worker that has exited but no tick has reaped yet (issue 96): the task is still `running` on disk."""
+    return st.get("state") == "running" and bool(st.get("pid")) and not pid_alive(st["pid"])
+
+def loop_state():
+    """True if forge loop is running, False if it was and is not, None if it never ran here (cron may run `forge run`)."""
+    try: return pid_alive(int((ROOT / "logs" / "loop.version").read_text().split()[1]))
+    except FileNotFoundError: return None
+    except (OSError, IndexError, ValueError): return False
+
+def reap_hint():
+    """What reaps a finished worker. Not `forge run` while the loop runs: the tick has no lock, two could reap one task."""
+    return "the loop reviews it on its next tick" if loop_state() else "forge run reviews it"
+
 SUMMARY_LIMIT = 100_000   # bytes of a worker's summary forge keeps
 
 def review_diff(args, wt):
@@ -3882,7 +3898,7 @@ def status_note(tid, spec, st, tasks, c):
     if s == "queued":
         unmet = [f"{d.split('--', 1)[-1]} ({'PR ' if tasks[d][1].get('pr_url') and why == 'not merged' else ''}{why})" for d, why in waiting_on(tid, tasks, c)]
         return "after " + ", ".join(unmet) if unmet else f"retrying: {squeezed(st['fetch_error'])[:70]}" if st.get("fetch_error") else "ready to start"
-    if s == "running": return f"{st.get('model')} since {str(st.get('started',''))[11:16]}Z"
+    if s == "running": return NOT_REAPED if finished(st) else f"{st.get('model')} since {str(st.get('started',''))[11:16]}Z"
     if s == "needs_human": return "you: forge review --open"
     if s == "owner": return ("you: forge owner run " + tid) if spec.get("owner_run") else ("you: do it by hand, then forge approve " + tid)
     if s == "failed": return ("worker: " if any(str(st.get("reason") or "").startswith(k) for k in ("wrong repo", "already done", "blocked", "needs decision", "unknown")) else "env: ") + squeezed(st.get("reason") or "")[:70]
@@ -3954,7 +3970,11 @@ def next_step(c, rows):
     publish_it = f"forge approve {sorted(bare)[0]} --merge (or --pr to open it only); {len({t for t in queued for d, why in waits[t] if d in bare})} queued task(s) wait for it to be merged" if bare else ""
     pulls = {(t, d) for t in queued for d, why in waits[t] if why == "not pulled"}
     pull = f"pull {' and '.join(sorted({pull_command(c, repo_for(c, tasks[d][0])[1]) for _, d in pulls}))}; {len({t for t, _ in pulls})} queued task(s) wait for your checkout (the loop notices on its next tick)"
-    if running: return f"{merge if held else publish_it if bare else pull if pulls else 'nothing for you'}; {len(running)} running, {len(queued)} queued. Check back in a few minutes."
+    if running:
+        done = [t for t in running if finished(tasks[t][1])]
+        reap = f"{len(done)} finished and not reaped yet ({', '.join(done[:3])}{'…' if len(done) > 3 else ''}): " + ("the loop reviews them on its next tick" if loop_state() else "forge run") if done else ""
+        lead = merge if held else publish_it if bare else pull if pulls else ""
+        return f"{'; '.join(x for x in (reap, lead) if x) or 'nothing for you'}; {len(running)} running, {len(queued)} queued." + ("" if done else " Check back in a few minutes.")
     step = next((o for o in owner if any(d == o for deps in waits.values() for d, _ in deps)), None)
     if step: return f"queued tasks wait on your owner step {step}: forge owner run {step}"
     if owner and not queued:
@@ -4012,16 +4032,13 @@ def dashboard_data(c, detail=None):
         tasks.append({"id": tid, "ticket": key((tid, spec, st))[0][1], "state": s, "repo": str(spec.get("repo") or "-"), "cx": cx[:3] if cx in ("low", "medium", "high") else "-",
                       "model": str(st.get("model") or "-"), "rounds": int(st.get("rounds") or 0), "red": int(st.get("red_rounds") or 0),
                       "risk": risk if risk in ("low", "medium", "high") else "-", "goal": str(spec.get("goal") or ""), "reason": why if s == "failed" else stuck, "fetch_failed": bool(stuck),
-                      "failure": f"worker: {kind}, see reason" if kind else "env: see reason", "since": clock(st.get("started")) if s == "running" else "",
+                      "failure": f"worker: {kind}, see reason" if kind else "env: see reason", "since": clock(st.get("started")) if s == "running" else "", "finished": finished(st),
                       "after": waiting_on(tid, states, c) if s == "queued" else [], "merged": bool(s == "approved" and counts_as_merged(spec, st)), "pr": str(st.get("pr_url") or ""), "publishable": can_publish_later(st),
                       "owner_run": bool(spec.get("owner_run")), "verdict": verdict, "not_reviewed": "" if (d / "gate.log").exists() else "tests never ran",
                       "findings": [f"{f.get('issue')} ({f.get('severity')}, {f.get('file')}:{f.get('line')})" if isinstance(f, dict) else str(f) for f in found],
                       "review": str(rv.get("summary_for_human") or ""), "history": hist, "no_summary": "" if (d / "worker.log").exists() else "the worker never started",
                       "summary": (d / "summary.md").read_text(errors="replace") if tid == detail and (d / "summary.md").exists() else ""})
-    lv = ROOT / "logs" / "loop.version"
-    try: loop = pid_alive(int(lv.read_text().split()[1]))
-    except FileNotFoundError: loop = None   # never ran here (cron may run `forge run`): nothing has stopped, as in forge status
-    except (OSError, IndexError, ValueError): loop = False
+    loop = loop_state()   # None: never ran here (cron may run `forge run`): nothing has stopped, as in forge status
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return {"time": f"{datetime.now():%H:%M}", "version": VERSION, "spend": sum(r["cost_usd"] for r in ledger_rows() if r["t"][:10] == today), "loop": loop, "loop_cmd": "forge loop",
             "closed": [p.stem for p in (ROOT / "tickets").glob("*.closed")], "error": "", "tasks": tasks}
@@ -4282,10 +4299,19 @@ def cmd_why(args):
     c = cfg(); tid = args[0]; st = load(tid, "state.json") or die(f"no task {tid}"); spec = load(tid, "spec.json")
     summary = (task_dir(tid) / "summary.md").read_text() if (task_dir(tid) / "summary.md").exists() else ""
     print(f"{tid}: {st.get('state')} in {spec.get('repo')}; reason: {squeezed(st.get('reason') or '-')}")
+    done = finished(st)
+    if done: print(f"{NOT_REAPED}: {reap_hint()}")
     log = (task_dir(tid) / "worker.log").read_text() if (task_dir(tid) / "worker.log").exists() else ""
     blocked = re.findall(r"BLOCKED by forge policy: ([^\n\"]{0,200})", log)
     if blocked: print("guard blocked the worker " + str(len(blocked)) + " time(s); last: " + squeezed(blocked[-1]))
-    if summary:
+    if done:
+        said = repo_text(st["worktree"], "FORGE_SUMMARY.md", SUMMARY_LIMIT) if st.get("worktree") else None   # as the reap reads it: no links, ordinary files only
+        if said is None or not said.strip(): print("the worker wrote no summary")
+        else:
+            nd, m = said.split("## Not done", 1), re.search(r"^NO_CHANGES:.*$", said, re.M)
+            lines = ([m.group()] if m else []) + (nd[1] if len(nd) > 1 else "" if m else said).strip().splitlines()
+            print("worker's report (not reviewed yet):\n  " + "\n  ".join(map(squeezed, lines[:12])))
+    elif summary:
         nd = summary.split("## Not done", 1)
         print("worker's summary (not done / assumptions):\n  " + "\n  ".join(map(squeezed, (nd[1] if len(nd) > 1 else summary).strip().splitlines()[:12])))
     if st.get("state") == "failed": print("do: " + failed_next(c, tid, st))
@@ -4411,7 +4437,7 @@ close KEY --superseded-by NEW --reason "..."
   "finance": "forge finance report [--post]\nNotional API-equivalent spend per role and the outcomes table (false accepts, rework, cost by model tier). Cells with n<10 are not evidence.",
   "add": "forge add \"<goal>\" --issue N --repo NAME [--accept \"<cmd>\"]\nOne task without a planner, default-tier model, tied to issue N and run in repo NAME (required when more than one repo is mapped). For chores, not features. --jira is accepted as an alias of --issue.",
   "version": "forge version\nInstalled version and the version the running loop started with; a loop older than the install needs restarting.",
-  "why": "forge why <id>\nWhy a task is failed or waiting: the worker's NO_CHANGES line or its 'Not done' section, what the guard blocked, and the one command that moves it. Workers that stop without a diff must say why in a form forge can act on: wrong-repo (forge moves the task itself), already-done, blocked, needs-decision.",
+  "why": "forge why <id>\nWhy a task is failed or waiting; for a worker that has finished but is not reaped yet, its own report, marked not reviewed. The worker's NO_CHANGES line or its 'Not done' section, what the guard blocked, and the one command that moves it. Workers that stop without a diff must say why in a form forge can act on: wrong-repo (forge moves the task itself), already-done, blocked, needs-decision.",
   "rm": "forge rm <id>\nDelete a task nothing came out of (queued, failed, owner): stops its worker if running, removes worktree and branch, deletes the task. Approved or needs_human tasks are refused; reject or approve those.",
   "discover": "forge discover <decisions.md> --project NAME | answer NAME\nProduct-team pass over a decisions document: questions first, then backlog, ADRs, tests and costs. Optional; see README.",
   "backlog": "forge backlog render|show|resolve|approve NAME\nResolve walks challenger findings into decisions; approve creates the issues, tickets/ and CLAUDE.md.",

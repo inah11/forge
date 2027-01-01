@@ -115,6 +115,10 @@ def next_step(snap):
     if not by_state(tasks, *ACTIVE) and any(t["fetch_failed"] for t in ready(tasks)): return step("forge status", "a fetch from origin is failing; the loop retries every tick")
     if snap["loop"] is False and (ready(tasks) or by_state(tasks, *ACTIVE)): return step(snap["loop_cmd"], f"the loop is stopped; {plural(len(by_state(tasks, 'queued', *ACTIVE)), 'task')} unfinished")
     if snap["loop"] is None and ready(tasks) and not by_state(tasks, *ACTIVE): return step("", f"{len(ready(tasks))} queued and ready; still queued after 5 minutes: start forge loop")
+    done = [t for t in by_state(tasks, "running") if t.get("finished")]
+    if done:
+        what = f"{plural(len(done), 'worker')} finished, not reaped yet{ids(done)}"
+        return step("", what + "; the loop reviews it on its next tick") if snap["loop"] else step("forge run", what)
     if by_state(tasks, *ACTIVE) or ready(tasks): return step("", f"nothing for you: {len(by_state(tasks, *ACTIVE))} running, {len(queued)} queued")
     if queued: return step("forge status", f"{len(queued)} queued, all behind work that is not approved")
     for key in dict.fromkeys(t["ticket"] for t in tasks):
@@ -127,6 +131,7 @@ def note(t, snap, w, detail=False):
     if s == "needs_human": you, text = "you:", " forge review --open"
     elif s == "owner" and not detail: you, text = "you:", " owner step, see detail"
     elif s == "owner": you, text = "you:", f" forge owner run {t['id']}" if t["owner_run"] and safe_id(t["id"]) else " do its steps by hand, then forge approve <id>"
+    elif s == "running" and t.get("finished"): text = "finished, not reaped yet"
     elif s == "running": text = f"running since {t['since']}" if t["since"] else "running"
     elif s == "reviewing": text = "the tech lead is reading the diff"
     elif s == "failed": text = t["failure"]
