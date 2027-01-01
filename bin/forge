@@ -4203,6 +4203,7 @@ def publish_committed(c, tid, st, spec, args):
 def cmd_approve(args):
     if not args: die("usage: forge approve <id> [-m msg] [--pr | --merge] | forge approve <id> --merged | forge approve <owner step id> --pr-url URL")
     c = cfg(); tid = args[0]; st = load(tid, "state.json"); spec = load(tid, "spec.json")
+    if not spec or not st: die(f"no task {tid} (forge status lists them)")
     if "--merged" in args:   # work merged outside forge (another host, edited before merging) that check_merged cannot recognise
         if st["state"] != "approved": die(f"{tid} is {st['state']}: --merged is for a task you approved and have merged yourself")
         if st.get("pr_url") and (pr := pr_state(c, st["pr_url"])) not in ("MERGED", "CLOSED"):
@@ -4333,7 +4334,8 @@ def cmd_reject(args):
     tid = args[0]; tag = args[args.index("--tag") + 1]
     if tag not in REJECT_TAGS: die(f"tag must be one of {', '.join(REJECT_TAGS)}")
     reason = [a for i, a in enumerate(args[1:], 1) if a not in ("--tag", "--repo") and args[i - 1] not in ("--tag", "--repo")][-1]
-    st = load(tid, "state.json") or {}
+    st = load(tid, "state.json")
+    if not load(tid, "spec.json") or not st: die(f"no task {tid} (forge status lists them)")
     if "--repo" in args:
         c = cfg(); newr = args[args.index("--repo") + 1]
         if newr not in repos(c): die(f"--repo must be one of {', '.join(repos(c))}")
